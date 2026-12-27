@@ -308,8 +308,8 @@ class EndToEnd(RelayCase):
         self.assertFalse(self.dot.call("post_update", job_id=job, text="Planning: one file, then git status.")[1])
         wrote, err, _ = self.dot.call("write_file", job_id=job, path="hello.txt", content="hi\n")
         self.assertFalse(err)
-        ran, err, _ = self.dot.call("run_command", job_id=job, command="cat hello.txt && git status --short")
-        self.assertEqual((ran["exit_code"], err), (0, False))
+        ran, err, _ = self.dot.call("run_command", job_id=job, command="Get-Content hello.txt; git status --short" if os.name == "nt" else "cat hello.txt && git status --short")
+        self.assertEqual((ran.get("exit_code"), err), (0, False), ran)
         self.assertIn("?? hello.txt", ran["output"])
         self.dot.call("finish_task", job_id=job, answer="Created hello.txt. git status shows it untracked.")
         out, errout = proc.communicate(timeout=60)
@@ -323,7 +323,8 @@ class EndToEnd(RelayCase):
         kinds = {i.get("type") for i in items}  # Codex ran Pookie's actions itself
         self.assertTrue({"command_execution", "file_change"} <= kinds, kinds)
         self.assertEqual((self.repo / "hello.txt").read_text(), "hi\n")
-        self.assertFalse((self.repo / "hello.txt").stat().st_mode & 0o022)
+        if os.name != "nt":
+            self.assertFalse((self.repo / "hello.txt").stat().st_mode & 0o022)
         # The finished task is closed to Pookie: no lingering shell on the Mac.
         self.assertTrue(self.dot.call("run_command", job_id=job, command="echo late")[1])
 
@@ -402,8 +403,8 @@ class EndToEnd(RelayCase):
             self.dot.call("get_task", job_id=job)
             _, err, content = self.dot.call("write_file", job_id=job, path="made.txt", content="x\n")
             self.assertFalse(err, content)
-            ran, err, content = self.dot.call("run_command", job_id=job, command="touch ran.txt")
-            self.assertEqual((err, ran["exit_code"]), (False, 0), content)
+            ran, err, content = self.dot.call("run_command", job_id=job, command="New-Item ran.txt -ItemType File" if os.name == "nt" else "touch ran.txt")
+            self.assertEqual((err, ran.get("exit_code")), (False, 0), ran)
             self.dot.call("finish_task", job_id=job, answer="Made both files.")
             printed.reset_mock()
             bridge.wait([task], timeout=120)
@@ -998,7 +999,9 @@ class Native(RelayCase):
         bridge.MODELS_CACHE = self.dir / "missing.json"
         try:
             app, tid, _, job = self.start()
-            self.assertIn("native", json.dumps(self.cmd(job, "echo native")))
+            ran = self.cmd(job, "echo native")
+            self.assertEqual(ran.get("exit_code"), 0, ran)
+            self.assertEqual(ran["output"].strip(), "native")
             self.assertNotIn("fallback", self.logged())
             self.dot.call("finish_task", job_id=job, answer="ok")
             self.assertEqual(agent_text(app.wait_turn(tid)), "ok")

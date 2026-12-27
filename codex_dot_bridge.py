@@ -1095,6 +1095,8 @@ class Relay:
                 more["output"] = (result.get("output") or "") + (more.get("output") or "")
                 result = more
             return {**result, "cwd": str(cwd)}
+        if os.name == "nt":
+            raise ToolError("Codex did not offer exec_command on Windows.")
         log("fallback", job=job["id"], tool="run_command")
         with self.cond:
             self._add(job["id"], "thinking", "$ " + command.strip()[:UPDATE_LIMIT - 2])
@@ -2305,12 +2307,19 @@ def delegate(task, cwd, cfg=None):
     # folder, no network) unless the user's config.toml chose a sandbox. Quote the provider: "123" must stay a string.
     run = [codex, "exec", "--json", "--skip-git-repo-check", "-m", MODEL_SLUG, "-c", f'model_provider="{PROVIDER}"',
            *([] if user_sandbox() else ["-s", "workspace-write"]), "-C", str(folder), "-o", str(box / "result.md"), "-"]
-    q = shlex.quote
-    script = (f"{' '.join(q(a) for a in run)} < {q(str(box / 'task.md'))} > {q(str(box / 'events.jsonl'))} "
-              f"2> {q(str(box / 'log.txt'))}; "
-              f"echo $? > {q(str(box / 'exit.tmp'))} && mv {q(str(box / 'exit.tmp'))} {q(str(box / 'exit'))}")
-    proc = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name == "nt":
+        with (box / "task.md").open("rb") as task_file, (box / "events.jsonl").open("wb") as events, (box / "log.txt").open("wb") as errors:
+            worker = ("import subprocess,sys,os; code=subprocess.call(sys.argv[1:]); "
+                      "open('exit.tmp','w').write(str(code)); os.replace('exit.tmp','exit')")
+            proc = subprocess.Popen([sys.executable, "-c", worker, *run], cwd=box, stdin=task_file,
+                                    stdout=events, stderr=errors, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        q = shlex.quote
+        script = (f"{' '.join(q(a) for a in run)} < {q(str(box / 'task.md'))} > {q(str(box / 'events.jsonl'))} "
+                  f"2> {q(str(box / 'log.txt'))}; "
+                  f"echo $? > {q(str(box / 'exit.tmp'))} && mv {q(str(box / 'exit.tmp'))} {q(str(box / 'exit'))}")
+        proc = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     atomic_write(box / "meta.json", json.dumps({**meta, "pid": proc.pid}).encode())
     print(f"Started task {task_id} on {NAME} in {folder}.\nWait for it with: {cli('wait')}")
 
@@ -2988,8 +2997,8 @@ USAGE = """Codex Dot Bridge: use your ChatGPT Dot as a model in Codex.
 
 
 def main(argv):
-    if sys.platform == "win32":
-        raise SystemExit("Codex Dot Bridge runs on macOS and Linux.")
+    if sys.platform == "win32" and argv[1:2] in (["setup"], ["connect"], ["uninstall"]):
+        raise SystemExit("Windows installation is not enabled in this test build.")
     os.umask(0o077)
     cmd, rest = (argv[1] if len(argv) > 1 else "help"), argv[2:]
     if cmd == "serve":
