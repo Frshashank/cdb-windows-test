@@ -5,6 +5,7 @@ which go over real HTTP to the relay's MCP endpoint exactly as tunnel-client for
 Run: python3 test_codex_dot_bridge.py  (macOS or Linux with Codex installed)
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -452,6 +453,33 @@ class EndToEnd(RelayCase):
         self.assertNotIn("fallback", self.logged())  # Codex ran both actions itself
 
 
+    def test_a_worktree_task_runs_in_real_codex_and_comes_back(self):
+        self.dot.subscribe(self.fake)
+        subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "first"],
+                       cwd=self.repo, check=True)
+        config = self.codex_home / "config.toml"
+        config.write_text(config.read_text().replace('sandbox_mode = "workspace-write"\n', ""))
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.codex_home)}), \
+                mock.patch.object(bridge, "CODEX_CONFIG", config), mock.patch("builtins.print") as printed:
+            bridge.delegate("Write made.txt, then run touch ran.txt.", str(self.repo), self.cfg, worktree=True)
+            task = re.search(r"Started task (\w+)", str(printed.call_args_list)).group(1)
+            job = self.fake.wait(1, timeout=60)["data"]["job_id"]
+            got, _, _ = self.dot.call("get_task", job_id=job)
+            self.assertIn("new git worktree of", got["prompt"])
+            self.assertTrue(bridge.inside(got["repo_root"], bridge.worktrees()), got["repo_root"])
+            _, err, content = self.dot.call("write_file", job_id=job, path="made.txt", content="x\n")
+            self.assertFalse(err, content)
+            ran, err, content = self.dot.call("run_command", job_id=job, command="New-Item ran.txt -ItemType File" if os.name == "nt" else "touch ran.txt")
+            self.assertEqual((err, ran.get("exit_code")), (False, 0), ran)
+            self.dot.call("finish_task", job_id=job, answer="Made both files.")
+            bridge.wait([task], timeout=120)
+            self.assertFalse((self.repo / "made.txt").exists())
+            bridge.apply(task)
+        self.assertTrue((self.repo / "made.txt").exists() and (self.repo / "ran.txt").exists())
+        self.assertEqual(bridge.open_worktrees(), "")
+        self.assertNotIn("fallback", self.logged())  # Codex ran both actions itself, in its sandbox
+
+
 class Failures(RelayCase):
     def test_no_pookie_subscribed_says_so_in_codex(self):
         proc = self.codex_exec("hello")
@@ -656,6 +684,199 @@ class Failures(RelayCase):
         self.assertEqual(self.fake.events, [])
 
 
+class Wake(RelayCase):
+    """A run that dies mid-task: the task goes out again and the next run goes on from there."""
+
+    def test_a_silent_run_is_replaced_and_the_task_ends_well(self):
+        # Seen live on 12-21: runs died mid-task on every lane, and each task hung for an hour, then failed.
+        self.cfg.update(wake_s=2, idle_timeout_s=60)
+        job = self.raw_job()
+        self.dot.call("write_file", job_id=job, path="half.py", content="x = 1\n")
+        self.dot.call("run_command", job_id=job, command="python3 half.py")
+        again = self.fake.wait(2, timeout=15)  # the run says nothing more
+        self.assertEqual(again["data"]["job_id"], job)
+        self.assertNotEqual(again["eventId"], self.fake.events[0]["eventId"])  # ChatGPT may drop an ID it has seen
+        self.assertIn("Sending it the task again", self.updates_text(job))
+        got, err, _ = self.dot.call("get_task", job_id=job)
+        self.assertFalse(err)
+        self.assertEqual(got["progress_so_far"], ["wrote half.py", "$ python3 half.py -> exit 0"])
+        self.dot.call("finish_task", job_id=job, answer="checked")
+        self.assertFalse(self.dot.call("finish_task", job_id=job, answer="Done after a restart.")[1])
+        self.raw_thread.join(20)
+        self.assertIn("Done after a restart.", self.raw_result["r"][1])
+        self.assertTrue(self.dot.call("get_task", job_id=job)[1])  # the first run wakes up late: the task is over
+
+    def test_a_task_nobody_started_goes_out_again(self):
+        self.cfg.update(pickup_wake_s=1, pickup_timeout_s=4)
+        self.dot.subscribe(self.fake)
+        out = {}
+        self.raw_thread = threading.Thread(target=lambda: out.update(r=self.raw_responses()))
+        self.raw_thread.start()
+        self.fake.wait(3, timeout=15)
+        self.raw_thread.join(20)
+        self.assertIn("didn't start within", out["r"][1])  # and it still ends if nobody ever comes
+        self.assertEqual(len({e["eventId"] for e in self.fake.events}), len(self.fake.events))
+
+    def test_late_delivery_and_wake_leave_a_finished_job_closed(self):
+        job = self.raw_job()
+        self.dot.call("finish_task", job_id=job, answer="ok")
+        count = len(self.fake.events)
+        self.relay.wake(job, 10)
+        self.assertEqual(len(self.fake.events), count)
+        self.relay.deliver(job)
+        self.assertEqual(self.job(job)["state"], "done")
+        self.assertTrue(self.dot.call("get_task", job_id=job)[1])
+
+    def test_read_activity(self):
+        job = self.raw_job()
+        with self.relay.cond:
+            before = self.relay.job(job)["touched"]
+        self.assertFalse(self.dot.call("list_files", job_id=job)[1])
+        self.assertGreater(self.relay.job(job)["touched"], before)
+
+    def test_a_working_run_is_left_alone(self):
+        self.cfg.update(wake_s=3)
+        job = self.raw_job()
+        for _ in range(5):  # a word every second, 5 s in all
+            time.sleep(1)
+            self.dot.call("post_update", job_id=job, text="still on it")
+        self.assertEqual(len(self.fake.events), 1)
+        with self.relay.cond:  # waiting for the user to approve a command in Codex isn't silence of the Dot
+            self.relay.calls["x"] = {"id": "x", "job": job, "kind": "command", "state": "pending", "created": time.time(),
+                                     "sent": None, "batch": None, "result": None, "payload": {}, "extra": {}}
+            self.relay.native[job] = {"exec_command": True}
+            self.relay.calls["x"]["state"] = "sent"
+            self.relay.calls["x"]["sent"] = time.time()
+        time.sleep(5)
+        self.assertEqual(len(self.fake.events), 1)
+
+
+class Steps(RelayCase):
+    """do_steps: many steps for one model turn. And the check before a task may finish."""
+
+    def steps(self, job, *steps):
+        out, err, content = self.dot.call("do_steps", job_id=job, steps=list(steps))
+        self.assertFalse(err, content)
+        return out
+
+    def test_cancel_during_batch_prevents_next_write(self):
+        job = self.raw_job()
+        result = {}
+        worker = threading.Thread(target=lambda: result.update(self.steps(
+            job, {"tool": "run_command", "command": "touch started; sleep 2"},
+            {"tool": "write_file", "path": "late", "content": "bad"})))
+        worker.start()
+        self.wait_for(lambda: (self.repo / "started").exists())
+        self.assertIn("still running", self.dot.call("finish_task", job_id=job, answer="ok")[2][0]["text"])
+        with self.relay.cond:
+            self.relay._end(job, "cancelled", "error", "Stopped")
+        worker.join(10)
+        self.assertIn("stopped", result["results"][-1]["error"])
+        self.assertFalse((self.repo / "late").exists())
+        self.assertNotIn(job, self.relay.journal)
+        self.assertNotIn(job, self.relay.busy)
+
+    def test_exhausted_budget_skips_the_write(self):
+        job = self.raw_job()
+        self.cfg["native_wait_s"] = 0
+        out = self.steps(job, {"tool": "write_file", "path": "late", "content": "bad"})
+        self.assertEqual(out["not_run"], 1)
+        self.assertIn("out of time", out["note"])
+        self.assertFalse((self.repo / "late").exists())
+
+    def test_steer_stops_a_batch_before_the_next_write(self):
+        job = self.raw_job()
+        with self.relay.cond:
+            self.relay.steers[job] = ["don't write files"]
+        out = self.steps(job, {"tool": "write_file", "path": "wrong", "content": "x"})
+        self.assertEqual(out["not_run"], 1)
+        self.assertEqual(out["user_added"], ["don't write files"])
+        self.assertFalse((self.repo / "wrong").exists())
+
+    def test_read_batch(self):
+        job = self.raw_job()
+        (self.repo / "sample").write_text("hello")
+        read = {"tool": "read_file", "path": "sample"}
+        out, err, content = self.dot.call("read_steps", job_id=job, steps=[read] * 20)
+        self.assertFalse(err, content)
+        self.assertEqual([r["content"] for r in out["results"]], ["hello"] * 20)
+        for tool in ("write_file", "edit_file", "run_command", "do_steps", None, []):
+            bad = dict(tool=tool, path="sample", content="wrong", command="touch bad")
+            self.assertTrue(self.dot.call("read_steps", job_id=job, steps=[read, bad])[1])
+        self.assertEqual((self.repo / "sample").read_text(), "hello")
+        self.assertFalse((self.repo / "bad").exists())
+        for value in (0, 111, False, None):
+            out = self.steps(job, {"tool": "run_command", "command": "touch bad", "timeout_seconds": value})
+            self.assertIn("error", out["results"][0])
+        self.assertFalse((self.repo / "bad").exists())
+
+    def test_review_after_retry(self):
+        job = self.raw_job()
+        self.dot.call("write_file", job_id=job, path="a.py", content="x = 1")
+        self.assertTrue(self.dot.call("finish_task", job_id=job, answer="ok")[1])
+        self.dot.call("write_file", job_id=job, path="a.py", content="x = 2")
+        self.dot.call("run_command", job_id=job, command="exit 2")
+        self.assertTrue(self.dot.call("finish_task", job_id=job, answer="ok")[1])
+        self.assertFalse(self.dot.call("finish_task", job_id=job, answer="ok")[1])
+        self.raw_thread.join(20)
+        self.assertIn("last command failed", self.raw_result["r"][1])
+
+    def test_steps_run_in_order_and_stop_at_a_failure(self):
+        job = self.raw_job()
+        out = self.steps(job, {"tool": "write_file", "path": "a.py", "content": "x = 1\n"},
+                         {"tool": "edit_file", "path": "a.py", "old_string": "1", "new_string": "2"},
+                         {"tool": "read_file", "path": "a.py"}, {"tool": "list_files"}, {"tool": "search", "pattern": "x ="},
+                         {"tool": "run_command", "command": "cat a.py"})
+        self.assertEqual([r["tool"] for r in out["results"]],
+                         ["write_file", "edit_file", "read_file", "list_files", "search", "run_command"])
+        self.assertEqual((out["results"][2]["content"], out["results"][5]["output"]), ("x = 2", "x = 2\n"))
+        self.assertNotIn("not_run", out)
+        for bad in ({"tool": "edit_file", "path": "a.py", "old_string": "zzz", "new_string": "q"},
+                    {"tool": "run_command", "command": "exit 3"}, {"tool": "read_file", "path": "nope"},
+                    {"tool": "write_file", "path": "b"}):
+            out = self.steps(job, {"tool": "read_file", "path": "a.py"}, bad, {"tool": "write_file", "path": "no.txt", "content": "x"})
+            self.assertEqual((len(out["results"]), out["not_run"]), (2, 1), bad)
+            self.assertIn("step 2 failed", out["note"])
+            self.assertFalse((self.repo / "no.txt").exists())
+        for bad in ([], [{"tool": "finish_task"}], [{"tool": "do_steps"}], ["x"], None, [{"tool": "list_files"}] * 21):
+            self.assertTrue(self.dot.call("do_steps", job_id=job, steps=bad)[1], bad)
+        secret = self.steps(job, {"tool": "read_file", "path": str(bridge.HOME / "config.json")})
+        self.assertIn("secrets", secret["results"][0]["error"])  # the same rules as the tools themselves
+        (self.repo / "p.png").write_bytes(b"x")
+        self.assertIn("read_file", self.steps(job, {"tool": "read_file", "path": "p.png"})["results"][0]["error"])
+        (self.repo / "big.txt").write_text("y" * 450_000)
+        out = self.steps(job, {"tool": "read_file", "path": "big.txt"}, {"tool": "list_files"})
+        self.assertIn("too long", out["note"])
+
+    def test_steps_share_one_time_limit(self):
+        self.cfg["native_wait_s"] = 14
+        job = self.raw_job()
+        started = time.time()
+        out = self.steps(job, *[{"tool": "run_command", "command": "sleep 3", "timeout_seconds": 60}] * 6)
+        self.assertLess(time.time() - started, 15)
+        self.assertIn("not_run", out)
+
+    def test_finish_asks_once_for_a_check_and_marks_untested_work(self):
+        job = self.raw_job()
+        self.dot.call("write_file", job_id=job, path="notes.md", content="words\n")
+        self.steps(job, {"tool": "write_file", "path": "a.py", "content": "x = 1\n"})
+        _, err, content = self.dot.call("finish_task", job_id=job, answer="Done.")
+        self.assertTrue(err)
+        self.assertIn("You changed a.py. No command ran after your last edit", content[0]["text"])
+        self.assertFalse(self.dot.call("finish_task", job_id=job, answer="Done.")[1])  # only once
+        self.raw_thread.join(20)
+        self.assertIn("final version is untested", self.raw_result["r"][1])
+        job = self.raw_job()
+        self.steps(job, {"tool": "write_file", "path": "a.py", "content": "x = 2\n"}, {"tool": "run_command", "command": "python3 a.py"})
+        self.assertNotIn("No command ran", self.dot.call("finish_task", job_id=job, answer="Done.")[2][0]["text"])
+        self.dot.call("finish_task", job_id=job, answer="Done.")
+        self.raw_thread.join(20)
+        self.assertNotIn("untested", self.raw_result["r"][1])
+        job = self.raw_job()  # text files and questions need no check
+        self.dot.call("write_file", job_id=job, path="notes.md", content="more\n")
+        self.assertFalse(self.dot.call("finish_task", job_id=job, answer="Done.")[1])
+
+
 class Security(RelayCase):
     def test_codex_endpoint_needs_token(self):
         self.assertEqual(self.raw_responses(token="wrong")[0], 401)
@@ -716,11 +937,21 @@ class Security(RelayCase):
         self.assertIn("finish_task", init["instructions"])
         names = [t["name"] for t in self.dot.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["list_tasks", "get_task", "wait_next", "get_history", "post_update", "update_plan", "save_note",
-                                 "get_skill", "list_files", "search", "read_file", "run_command", "command_output", "wait_call",
+                                 "get_skill", "list_files", "search", "read_file", "read_steps", "do_steps", "run_command", "command_output", "wait_call",
                                  "edit_file", "write_file", "ask_user", "finish_task"])
 
 
 class Protocol(RelayCase):
+    def test_tool_hints_tell_chatgpt_what_can_do_harm(self):
+        # Seen live: every progress line and plan asked the user for approval in ChatGPT. An unset hint counts as harmful.
+        tools = bridge.mcp(self.relay, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        hints = {t["name"]: t["annotations"] for t in tools}
+        self.assertEqual({n for n, h in hints.items() if h["destructiveHint"]},
+                         {"do_steps", "run_command", "command_output", "edit_file", "write_file"})
+        self.assertEqual({n for n, h in hints.items() if h["openWorldHint"]}, {"do_steps", "run_command", "command_output"})
+        self.assertTrue(hints["read_steps"]["readOnlyHint"])
+        self.assertFalse(any(h["readOnlyHint"] and h["destructiveHint"] for h in hints.values()))
+
     def test_mcp_edges(self):
         rpc = self.dot.rpc
         self.assertEqual(rpc("server/discover")["result"]["capabilities"], {"tools": {}, "events": {}})
@@ -931,7 +1162,9 @@ class Tools(RelayCase):
         self.assertEqual(script.stat().st_mode & 0o777, 0o755)  # keeps the file's mode
         self.assertTrue(self.dot.call("nope", job_id=job)[1])
         self.assertTrue(self.dot.call("finish_task", job_id=job, answer="")[1])
-        self.dot.call("finish_task", job_id=job, answer="done")
+        self.dot.call("run_command", job_id=job, command="true")
+        self.assertTrue(self.dot.call("finish_task", job_id=job, answer="check")[1])
+        self.assertFalse(self.dot.call("finish_task", job_id=job, answer="done")[1])
         self.assertTrue(self.dot.call("finish_task", job_id=job, answer="again")[1])
         self.raw_thread.join(60)
         self.assertIn('"delta": "done"', self.raw_result["r"][1])
@@ -970,6 +1203,41 @@ class Native(RelayCase):
         out, err, content = self.dot.call("run_command", job_id=job, command=command, **extra)
         self.assertFalse(err, content)
         return out
+
+    def test_batch_pauses_for_a_long_command(self):
+        app, tid, _, job = self.start()
+        self.cmd(job, "true")
+        with self.relay.cond:
+            old = self.calls()[0]["id"]
+            self.relay.calls[old]["created"] -= 3700
+        out, err, _ = self.dot.call("do_steps", job_id=job, steps=[
+            {"tool": "run_command", "command": "sleep 3; echo ready", "timeout_seconds": 1},
+            {"tool": "run_command", "command": "touch skipped"}])
+        self.assertFalse(err)
+        self.assertIn("still running", out["note"])
+        self.assertNotIn(old, self.relay.calls)
+        self.assertFalse((self.repo / "skipped").exists())
+        result, _, _ = self.dot.call("command_output", job_id=job, session_id=out["results"][0]["session_id"], wait_seconds=10)
+        self.assertEqual(result["output"].strip(), "ready")
+        self.dot.call("finish_task", job_id=job, answer="ok")
+        self.assertEqual(agent_text(app.wait_turn(tid)), "ok")
+
+    def test_slow_check_can_be_collected_without_running_it_twice(self):
+        app, tid, _, job = self.start()
+        self.dot.call("write_file", job_id=job, path="a.py", content="print(1)\n")
+        self.cfg["native_wait_s"] = 1
+        out = self.cmd(job, "sleep 3; echo once >> runs; exit 2")
+        self.assertTrue(out["running"])
+        _, err, msg = self.dot.call("finish_task", job_id=job, answer="done")
+        self.assertTrue(err)
+        self.assertIn("wait_call", msg[0]["text"])
+        self.cfg["native_wait_s"] = 15
+        result, err, _ = self.dot.call("wait_call", job_id=job, call_id=out["call_id"])
+        self.assertEqual((err, result["exit_code"]), (False, 2))
+        self.assertEqual((self.repo / "runs").read_text(), "once\n")
+        self.assertTrue(self.dot.call("finish_task", job_id=job, answer="checked")[1])
+        self.dot.call("finish_task", job_id=job, answer="reported")
+        self.assertIn("last command failed", agent_text(app.wait_turn(tid)))
 
     def test_commands_and_edits_run_in_codex(self):
         app, tid, _, job = self.start()
@@ -1026,6 +1294,15 @@ class Native(RelayCase):
         self.assertEqual(polled["exit_code"], 0)
         self.assertIn("polled", polled["output"])
 
+        # Several steps in one call, all run by Codex itself.
+        out, err, content = self.dot.call("do_steps", job_id=job, steps=[
+            {"tool": "write_file", "path": "s.py", "content": "print(1)\n"},
+            {"tool": "edit_file", "path": "s.py", "old_string": "1", "new_string": "2"},
+            {"tool": "run_command", "command": "python3 s.py"}])
+        self.assertFalse(err, content)
+        self.assertEqual((out["results"][2]["output"].strip(), out["results"][2]["exit_code"]), ("2", 0))
+
+        self.assertTrue(self.dot.call("finish_task", job_id=job, answer="All done.")[1])  # asks for a check first
         self.dot.call("finish_task", job_id=job, answer="All done.")
         turn = app.wait_turn(tid)
         kinds = [m["params"]["item"]["type"] for m in app.notes if m["method"] == "item/completed"]
@@ -1849,6 +2126,12 @@ if task.startswith("SLEEP"):
 if task.startswith("FAIL"):
     print("Error: the Dot couldn't be reached", file=sys.stderr)
     sys.exit(1)
+if "COMMIT" in task:  # a Dot with full access may commit in its worktree
+    open(os.path.join(cwd, "committed.txt"), "w").write("c\n")
+    os.system("cd '%s' && git add committed.txt && git -c user.name=x -c user.email=x@x commit -qm c" % cwd)
+if "NOTHING" in task:
+    open(out, "w").write("Read it.")
+    sys.exit(0)
 if task.startswith("BRIDGEERR"):  # the bridge ends a turn with its own error as the answer (no subscription, timeout)
     open(out, "w").write("\u26a0\ufe0f Bean isn't connected to the bridge yet.")
     sys.exit(0)
@@ -1857,9 +2140,7 @@ open(out, "w").write("Did it: " + task.strip())
 '''
 
 
-class Delegate(unittest.TestCase):
-    """delegate and wait: any Codex model hands tasks to the Dot and waits for them without spending tokens."""
-
+class DelegateCase(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(dir=ROOT))
         self.saved = bridge.HOME
@@ -1891,6 +2172,15 @@ class Delegate(unittest.TestCase):
 
     def started(self, said):
         return re.search(r"Started task (\w+)", said).group(1)
+
+    def run_cli(self, fn, *args, **kw):
+        with mock.patch("builtins.print") as printed:
+            code = fn(*args, **kw)
+        return code, "\n".join(" ".join(str(a) for a in c[0]) for c in printed.call_args_list)
+
+
+class Delegate(DelegateCase):
+    """delegate and wait: any Codex model hands tasks to the Dot and waits for them without spending tokens."""
 
     def test_tasks_run_in_codex_s_workspace_sandbox_unless_the_user_chose_one(self):
         # Seen in review: with no sandbox flag, codex exec used read-only and the Dot couldn't write a file.
@@ -1968,10 +2258,24 @@ class Delegate(unittest.TestCase):
             (bridge.HOME / "delegated").chmod(0o700)
         self.assertIn("outside the Codex sandbox", str(sandboxed.exception))
 
-    def run_cli(self, fn, *args, **kw):
-        with mock.patch("builtins.print") as printed:
-            code = fn(*args, **kw)
-        return code, "\n".join(" ".join(str(a) for a in c[0]) for c in printed.call_args_list)
+    def test_wait_all_timeout_and_retry(self):
+        with self.assertRaisesRegex(SystemExit, "task IDs"):
+            bridge.main(["x", "wait", "--all"])
+        task = self.started(self.run_cli(bridge.delegate, "SLEEP 2", str(self.repo))[1])
+        self.assertEqual(self.run_cli(bridge.wait, [task], timeout=0, wait_all=True)[0], 124)
+        code, output = self.run_cli(bridge.wait, [task, task], timeout=15, wait_all=True)
+        self.assertEqual((code, output.count(f"Task {task} done")), (0, 1))
+
+    def test_wait_all(self):
+        ids = [self.started(self.run_cli(bridge.delegate, task, str(self.repo))[1])
+               for task in ("quick", "SLEEP 2", "FAIL now")]
+        with self.assertRaises(SystemExit) as ended, mock.patch("builtins.print") as printed:
+            bridge.main(["x", "wait", "--all", *ids, "--timeout", "15"])
+        self.assertEqual(ended.exception.code, 1)
+        output = str(printed.call_args_list)
+        for task in ids:
+            self.assertEqual(output.count(f"Task {task} "), 1, output)
+        self.assertIn("No tasks", self.run_cli(bridge.wait, ids)[1])
 
     def test_wait_returns_each_task_as_it_finishes(self):
         _, said = self.run_cli(bridge.delegate, "SLEEP 8\nthen add made.txt", str(self.repo))
@@ -2047,6 +2351,501 @@ class Delegate(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Unknown option --sandbox"):
             bridge.main(["x", "delegate", "--cwd", str(self.repo), "--sandbox", "fix it"])
         self.assertFalse((bridge.HOME / "delegated").exists() and any((bridge.HOME / "delegated").iterdir()))
+
+
+class Worktrees(DelegateCase):
+    """delegate --worktree: a few reused folders and no branches, all gone after apply or drop."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "app").mkdir()
+        (self.repo / "app/a.txt").write_text("one\n")
+        (self.repo / ".gitignore").write_text("*.log\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first")
+
+    def git(self, *args, folder=None):
+        return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@x", *args], cwd=folder or self.repo,
+                              check=True, capture_output=True, text=True).stdout
+
+    def start(self, task="add it", folder=None):
+        said = self.run_cli(bridge.delegate, task, str(folder or self.repo), worktree=True)[1]
+        task_id = self.started(said)
+        return task_id, Path(json.loads((bridge.HOME / "delegated" / task_id / "meta.json").read_text())["cwd"]), said
+
+    def trees(self):
+        return self.git("worktree", "list").count("\n") - 1
+
+    def test_apply_brings_the_work_back_and_leaves_nothing(self):
+        (self.repo / "app/a.txt").write_text("edited by the user\n")
+        task, tree, said = self.start("COMMIT and add")
+        self.assertIn("1 uncommitted change(s)", said)
+        said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn(f"new git worktree of {self.repo.resolve()} at commit", said)  # the fake Dot repeats its task
+        self.assertIn("?? made.txt", said)
+        self.assertIn(bridge.cli(f"apply {task}"), said)
+        self.assertEqual((tree / "app/a.txt").read_text(), "one\n")
+        (tree / "bin.dat").write_bytes(bytes(range(256)))
+        (tree / "skip.log").write_text("ignored")
+        (tree / "run.sh").write_text("#!/bin/sh\n")
+        (tree / "run.sh").chmod(0o755)
+        self.assertFalse(bridge.is_secret(tree / "made.txt"))  # the Dot's file tools work there
+        self.git("commit", "-qm", "the project moves on", "--allow-empty")
+        said = self.run_cli(bridge.apply, task)[1]
+        self.assertIn("made.txt", said)
+        self.assertEqual((self.repo / "bin.dat").read_bytes(), bytes(range(256)))
+        self.assertTrue(os.access(self.repo / "run.sh", os.X_OK))
+        self.assertEqual((self.repo / "committed.txt").read_text(), "c\n")
+        self.assertFalse((self.repo / "skip.log").exists())
+        self.assertEqual((self.repo / "app/a.txt").read_text(), "edited by the user\n")
+        self.assertEqual((tree.exists(), self.trees(), bridge.open_worktrees()), (False, 0, ""))
+        self.assertEqual(self.git("branch").count("\n"), 1)
+        with self.assertRaisesRegex(SystemExit, "has no worktree"):
+            bridge.apply(task)
+
+    def test_a_conflict_changes_nothing_and_keeps_the_work(self):
+        (self.repo / "made.txt").write_text("the user's own")
+        task, tree, _ = self.start()
+        self.run_cli(bridge.wait, [task], timeout=30)
+        (tree / "other.txt").write_text("y")
+        with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+            self.run_cli(bridge.apply, task)
+        self.assertEqual((self.repo / "made.txt").read_text(), "the user's own")
+        self.assertFalse((self.repo / "other.txt").exists())
+        self.assertTrue((tree / "other.txt").exists())
+        said = self.run_cli(bridge.drop, task)[1]
+        self.assertFalse(tree.exists())
+        self.assertIn("other.txt", (bridge.HOME / "delegated" / task / "worktree.patch").read_text())
+        self.assertIn("worktree.patch", said)
+
+    def test_paths_are_reused_and_old_ids_cannot_touch_new_work(self):
+        first, tree, _ = self.start()
+        self.run_cli(bridge.wait, [first], timeout=30)
+        fix = self.started(self.run_cli(bridge.delegate, "SLEEP 3", str(tree))[1])  # a follow-up in the same worktree
+        for command in (bridge.apply, bridge.drop):
+            with self.assertRaisesRegex(SystemExit, f"Task {fix} still runs"):
+                command(first)
+        self.run_cli(bridge.wait, [fix], timeout=30)
+        self.run_cli(bridge.apply, fix)
+        second, again, _ = self.start()
+        self.assertEqual(again, tree)
+        for old in (first, fix):
+            with self.assertRaisesRegex(SystemExit, "has no worktree"):
+                bridge.drop(old)
+        self.assertTrue(again.exists())
+
+    def test_wait_removes_a_worktree_with_nothing_in_it(self):
+        task, tree, _ = self.start("NOTHING to change")
+        said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn("so its worktree was removed", said)
+        self.assertEqual((tree.exists(), self.trees()), (False, 0))
+        task, tree, _ = self.start("NOTHING but COMMIT")  # git status is clean, the work is in a commit
+        said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn("It also made commits there", said)
+        self.assertTrue(tree.exists())
+
+    def test_a_project_has_at_most_six(self):
+        tasks = [self.start()[0] for _ in range(bridge.LANES)]
+        self.assertEqual(self.trees(), bridge.LANES)
+        with self.assertRaisesRegex(SystemExit, "All 6 worktrees") as full:
+            self.start()
+        self.assertIn(tasks[0], str(full.exception))
+        self.assertEqual(len(list((bridge.HOME / "delegated").iterdir())), bridge.LANES)  # the refused task left nothing
+        while "Still running" in self.run_cli(bridge.wait, tasks, timeout=30)[1]:
+            pass
+        with mock.patch("builtins.print"):
+            bridge.main(["x", "drop", *tasks])
+        self.assertEqual((self.trees(), bridge.open_worktrees()), (0, ""))
+
+    def test_subfolders_and_what_cannot_get_a_worktree(self):
+        task, work, _ = self.start(folder=self.repo / "app")
+        self.assertEqual(work.name, "app")
+        self.run_cli(bridge.wait, [task], timeout=30)
+        self.run_cli(bridge.apply, task)
+        self.assertTrue((self.repo / "app/made.txt").exists())
+        (self.repo / "new").mkdir()
+        with self.assertRaisesRegex(SystemExit, "isn't in the last commit"):
+            self.start(folder=self.repo / "new")
+        empty = self.dir / "empty"
+        empty.mkdir()
+        for init in (False, True):  # no repo, then a repo without a commit
+            if init:
+                self.git("init", "-q", folder=empty)
+            with self.assertRaisesRegex(SystemExit, "needs a git repo with a commit"):
+                self.start(folder=empty)
+        self.assertEqual(self.trees(), 0)
+
+    def test_leftovers_and_deleted_folders_do_not_block_new_tasks(self):
+        task, tree, _ = self.start()
+        self.run_cli(bridge.wait, [task], timeout=30)
+        shutil.rmtree(tree)  # deleted by hand: git still lists it
+        self.run_cli(bridge.drop, task)
+        task, again, _ = self.start()
+        self.assertEqual(again, tree)
+        self.run_cli(bridge.wait, [task], timeout=30)
+        shutil.rmtree(self.repo)  # the project is gone
+        self.run_cli(bridge.drop, task)
+        self.assertFalse(tree.exists())
+
+    # Everything below was proven by a run in review.
+    def done(self, task="NOTHING"):
+        task_id, tree, _ = self.start(task)
+        self.run_cli(bridge.wait, [task_id], timeout=30)
+        return task_id, tree
+
+    def test_applies_at_the_same_time_keep_both_tasks_work(self):
+        for n in range(40):
+            (self.repo / f"f{n}.txt").write_text("".join(f"{i}\n" for i in range(30)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        first, second = self.start("add"), self.start("COMMIT and add")
+        self.run_cli(bridge.wait, [first[0]], timeout=30)
+        self.run_cli(bridge.wait, [second[0]], timeout=30)
+        for (_, tree, _), old, new in ((first, "2\n", "two\n"), (second, "27\n", "last\n")):
+            (tree / "made.txt").unlink()
+            for n in range(40):
+                path = tree / f"f{n}.txt"
+                path.write_text(path.read_text().replace(f"\n{old}", f"\n{new}"))
+        env = {**os.environ, "CODEX_DOT_BRIDGE_HOME": str(bridge.HOME)}
+        both = [subprocess.Popen([sys.executable, str(Path(bridge.__file__)), "apply", t[0]], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for t in (first, second)]
+        for proc in both:
+            self.assertEqual((proc.communicate(timeout=60)[0] and proc.returncode), 0)
+        for n in range(40):
+            text = (self.repo / f"f{n}.txt").read_text()
+            self.assertTrue("two\n" in text and "last\n" in text, n)
+
+    def test_an_apply_that_stops_halfway_puts_the_users_edits_back(self):
+        for name in ("a.txt", "z.txt"):
+            (self.repo / name).write_text("".join(f"{i}\n" for i in range(30)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "z")
+        task, tree, _ = self.start("add")
+        self.run_cli(bridge.wait, [task], timeout=30)
+        (tree / "lib").mkdir()
+        (tree / "lib/x.py").write_text("x")
+        mine = {}
+        for name in ("a.txt", "z.txt"):
+            (tree / name).write_text((tree / name).read_text().replace("\n2\n", "\ntwo\n"))
+            mine[name] = (self.repo / name).read_text().replace("\n27\n", "\nmine\n")
+            (self.repo / name).write_text(mine[name])
+        (self.repo / "lib").write_text("a file, not a folder")
+        with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+            self.run_cli(bridge.apply, task)
+        self.assertEqual({n: (self.repo / n).read_text() for n in mine}, mine)
+        self.assertEqual((self.repo / "lib").read_text(), "a file, not a folder")
+        self.assertFalse((self.repo / "made.txt").exists())
+        self.assertTrue((tree / "lib/x.py").exists())
+
+    def test_wait_never_removes_work_that_git_hides(self):
+        self.git("config", "status.showUntrackedFiles", "no")
+        task, tree = self.done("add")
+        self.assertTrue((tree / "made.txt").exists())
+        task, tree, _ = self.start("SLEEP 2 NOTHING")
+        self.git("commit", "-qm", "c", "--allow-empty", folder=tree)
+        self.git("checkout", "-q", "--detach", "HEAD~1", folder=tree)
+        said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn("It also made commits", said)
+        self.assertTrue(tree.exists())
+        self.git("config", "status.branch", "true")
+        self.assertFalse(self.done()[1].exists())  # and a user's setting doesn't keep an empty one
+
+    def test_apply_takes_only_the_tasks_changes_when_the_project_moved(self):
+        self.git("branch", "release")
+        (self.repo / "secret.txt").write_text("only on main")
+        self.git("add", ".")
+        self.git("commit", "-qm", "second")
+        task, _ = self.done("add")
+        self.git("checkout", "-q", "release")
+        self.run_cli(bridge.apply, task)
+        self.assertTrue((self.repo / "made.txt").exists())
+        self.assertFalse((self.repo / "secret.txt").exists())
+        (self.repo / "made.txt").unlink()
+        self.git("checkout", "-q", "-")
+        task, _ = self.done("add")
+        self.git("commit", "-q", "--amend", "-m", "amended")
+        self.run_cli(bridge.apply, task)
+        self.assertTrue((self.repo / "made.txt").exists())
+
+    def test_repos_inside_a_repo_never_lose_work(self):
+        task, tree = self.done("add")
+        (tree / "inner").mkdir()
+        (tree / "inner/x").write_text("x")
+        self.git("init", "-q", folder=tree / "inner")
+        self.git("add", ".", folder=tree / "inner")
+        self.git("commit", "-qm", "inner", folder=tree / "inner")
+        with self.assertRaisesRegex(SystemExit, "Nothing was applied"):
+            self.run_cli(bridge.apply, task)
+        self.assertTrue((tree / "inner/x").exists())
+        self.assertIn("weren't saved", self.run_cli(bridge.drop, task)[1])
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.git('rev-parse', 'HEAD').strip()},sub")
+        self.git("commit", "-qm", "a submodule")
+        with self.assertRaisesRegex(SystemExit, "submodules"):
+            self.start()
+
+    def test_every_worktree_can_be_removed(self):
+        real = bridge.git
+
+        def stopped(folder, *args, **kw):  # Ctrl-C right after git made the worktree
+            done = real(folder, *args, **kw)
+            if args[:2] == ("worktree", "add"):
+                raise KeyboardInterrupt
+            return done
+        with mock.patch.object(bridge, "git", stopped), self.assertRaises(KeyboardInterrupt):
+            bridge.add_worktree(self.repo.resolve(), "abc123")
+        self.assertIn("abc123", bridge.open_worktrees())
+        self.run_cli(bridge.drop, "abc123")
+        self.assertEqual(bridge.open_worktrees(), "")
+        task, tree = self.done("add")
+        (tree / "cache").mkdir()
+        (tree / "cache/x").write_text("x")
+        (tree / "cache").chmod(0o500)
+        self.run_cli(bridge.apply, task)
+        self.assertTrue((self.repo / "cache/x").exists() and not tree.exists())
+        tree.mkdir()  # a process that outlived cancel and drop wrote here again
+        (tree / "late.txt").write_text("late")
+        _, again = self.done("add")
+        self.assertEqual((again, (again / "late.txt").exists()), (tree, False))
+
+    def test_a_worktree_without_its_git_file_never_touches_a_repo_above_it(self):
+        self.git("init", "-q", folder=self.dir)  # like a home folder kept in git
+        task, tree = self.done("add")
+        (tree / ".git").unlink()
+        with self.assertRaisesRegex(SystemExit, "isn't a git worktree any more"):
+            self.run_cli(bridge.apply, task)
+        self.assertEqual(self.git("diff", "--cached", "--name-only", folder=self.dir), "")
+        self.assertIn("weren't saved", self.run_cli(bridge.drop, task)[1])
+
+    def test_a_removal_that_was_stopped_never_deletes_project_files(self):
+        def stopped(tree, project):  # killed halfway: files are gone, git's own .git file is still there
+            (tree / "app/a.txt").unlink()
+            raise KeyboardInterrupt
+        for task in ("add", "NOTHING"):
+            task_id, tree, _ = self.start(task)
+            with mock.patch.object(bridge, "clear_folder", stopped), self.assertRaises(KeyboardInterrupt):
+                self.run_cli(bridge.wait, [task_id], timeout=30)
+                self.run_cli(bridge.apply, task_id)
+            with self.assertRaisesRegex(SystemExit, "half removed"):
+                self.run_cli(bridge.apply, task_id)
+            if task == "NOTHING":
+                self.assertIn("half removed", self.run_cli(bridge.wait, [task_id], timeout=30)[1])
+            self.assertIn("half removed", bridge.open_worktrees())
+            self.assertTrue((self.repo / "app/a.txt").exists())
+            with self.assertRaisesRegex(SystemExit, "No task nope"), mock.patch("builtins.print"):
+                bridge.main(["x", "drop", "nope", task_id])  # the bad ID doesn't stop the good one
+            self.assertFalse(tree.exists())
+
+    def test_a_failed_apply_restores_folders_and_never_drops_the_backup(self):
+        (self.repo / "dir").mkdir()
+        for name in ("dir/in.txt", "m.txt", "z.sh"):
+            (self.repo / name).write_text("".join(f"{i}\n" for i in range(30)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        task, tree = self.done("add")
+        shutil.rmtree(tree / "dir")
+        (tree / "dir").write_text("now a file")
+        (tree / "lib").mkdir()
+        (tree / "lib/x.py").write_text("x")
+        mine = {"dir/in.txt": (self.repo / "dir/in.txt").read_text()}
+        for name in ("m.txt", "z.sh"):
+            (tree / name).write_text((tree / name).read_text().replace("\n2\n", "\ntwo\n"))
+            mine[name] = (self.repo / name).read_text().replace("\n27\n", "\nmine\n")
+            (self.repo / name).write_text(mine[name])
+        (tree / "z.sh").chmod(0o755)
+        (self.repo / "lib").write_text("in the way")
+        kept = bridge.HOME / "delegated" / task / "before-apply"
+        with mock.patch.object(bridge.shutil, "copy2", side_effect=self.copy_then_fail(3)), \
+                self.assertRaisesRegex(SystemExit, "Couldn't put these files back"):
+            self.run_cli(bridge.apply, task)
+        self.assertEqual({n: (kept / n).read_text() for n in mine}, mine)
+        with self.assertRaisesRegex(SystemExit, "stopped halfway"):  # a retry keeps the only copy
+            self.run_cli(bridge.apply, task)
+        self.assertEqual({n: (kept / n).read_text() for n in mine}, mine)
+        self.assertEqual(bridge.put_back(self.repo, [*mine, "dir", "lib/x.py", "made.txt"], kept), [])
+        shutil.rmtree(kept)
+        with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+            self.run_cli(bridge.apply, task)
+        self.assertEqual({n: (self.repo / n).read_text() for n in mine}, mine)
+        self.assertFalse(os.access(self.repo / "z.sh", os.X_OK) or (self.repo / "made.txt").exists() or kept.exists())
+        (self.repo / "lib").unlink()
+        self.run_cli(bridge.apply, task)
+        self.assertEqual((self.repo / "dir").read_text(), "now a file")
+        self.assertTrue("two\n" in (self.repo / "m.txt").read_text() and "mine\n" in (self.repo / "m.txt").read_text())
+
+    def copy_then_fail(self, good):
+        real, count = shutil.copy2, [0]
+
+        def copy(*args, **kw):
+            count[0] += 1
+            if count[0] > good:
+                raise OSError(28, "No space left on device")
+            return real(*args, **kw)
+        return copy
+
+    def test_wait_stays_short_and_survives_a_sandbox(self):
+        (self.repo / ".gitignore").write_text("node_modules\n")
+        self.git("commit", "-qam", "ignore")
+        task, tree, _ = self.start("SLEEP 2")
+        (tree / "node_modules/a").mkdir(parents=True)
+        for n in range(300):
+            (tree / f"node_modules/a/{n}").write_text("")
+            (tree / f"new{n}").write_text("")
+        said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn("!! node_modules/", said)
+        self.assertIn("more", said)
+        self.assertLess(said.count("\n"), 130)
+        task, tree, _ = self.start("NOTHING")
+        with mock.patch.object(bridge, "pool_lock", side_effect=PermissionError(1, "Operation not permitted")):
+            said = self.run_cli(bridge.wait, [task], timeout=30)[1]
+        self.assertIn(f"Task {task} done", said)
+        self.assertIn("outside the Codex sandbox", said)
+        self.assertTrue(tree.exists())
+
+    def test_a_commit_counts_without_gits_log_of_head(self):
+        self.git("config", "core.logAllRefUpdates", "false")
+        self.assertTrue(self.done("NOTHING but COMMIT")[1].exists())
+        self.assertFalse(self.done("NOTHING")[1].exists())
+
+    def test_a_cancelled_task_is_gone_before_its_folder_is_used_again(self):
+        late = self.dir / "late"
+        proc = subprocess.Popen([sys.executable, "-c", "import signal, time, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+                                 "print('up', flush=True); time.sleep(8); open(sys.argv[1], 'w')", str(late)],
+                                start_new_session=True, stdout=subprocess.PIPE)
+        proc.stdout.readline()
+        proc.stdout.close()
+        threading.Thread(target=proc.wait, daemon=True).start()
+        box = bridge.HOME / "delegated/aaa111"
+        box.mkdir(parents=True)
+        (box / "meta.json").write_text(json.dumps({"id": "aaa111", "cwd": str(self.repo), "started": time.time(), "pid": proc.pid}))
+        self.assertIn("Cancelled", self.run_cli(bridge.cancel, ["aaa111"])[1])
+        time.sleep(0.3)
+        self.assertEqual(proc.poll(), -signal.SIGKILL)
+        (box / "exit").unlink()
+        (box / "meta.json").write_text(json.dumps({"id": "aaa111", "cwd": str(self.repo), "started": time.time() - 61}))
+        self.assertEqual(bridge._outcome(box), "stopped")  # interrupted before Codex started
+
+    def test_cli(self):
+        with mock.patch("builtins.print") as printed:
+            bridge.main(["x", "delegate", "--worktree", "--cwd", str(self.repo), "add it"])
+            task = self.started(str(printed.call_args_list))
+            bridge.main(["x", "worktrees"])
+            self.assertIn(f"task {task}", str(printed.call_args_list[-1]))
+            self.run_cli(bridge.wait, [task], timeout=30)
+            bridge.main(["x", "apply", task])
+            bridge.main(["x", "worktrees"])
+            self.assertEqual(printed.call_args_list[-1][0][0], "No open worktrees.")
+        self.assertTrue((self.repo / "made.txt").exists())
+
+
+class TunnelProbe(unittest.TestCase):
+    def test_the_tunnel_clients_own_hello_is_not_chatgpt(self):
+        # Seen live: tunnel-client 0.0.23 sends these at every start, so doctor said ChatGPT was there without a plugin.
+        me = {"name": "tunnel-client", "version": "0.0.23+72a7169"}
+        probes = [("server/discover", {"_meta": {"io.modelcontextprotocol/clientInfo": me}}), ("initialize", {"clientInfo": me})]
+        for method, params in probes:
+            relay = mock.Mock()
+            self.assertIn("result", bridge.mcp(relay, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            relay.mark.assert_not_called()
+        for method, params in (("initialize", {"clientInfo": {"name": "openai-mcp"}}), ("initialize", {"clientInfo": 5}),
+                               ("server/discover", {"_meta": []}), ("tools/list", {})):
+            relay = mock.Mock()
+            bridge.mcp(relay, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            relay.mark.assert_called_once_with("chatgpt_seen")
+
+
+class SeveralDots(unittest.TestCase):
+    """setup --add: each Dot has its own bridge, and none of them changes or reads another one's."""
+
+    def setUp(self):
+        self.user = Path(tempfile.mkdtemp(dir=ROOT)).resolve()
+        self.first, self.codex = self.user / ".codex-dot-bridge", self.user / ".codex"
+        self.first.mkdir()
+        self.codex.mkdir()
+        (self.first / "config.json").write_text(json.dumps({"name": "Pookie", "port": 47321, "dot_token": "one"}))
+        self.env = {k: v for k, v in os.environ.items() if k not in ("CODEX_DOT_BRIDGE_HOME", "XDG_CONFIG_HOME")}
+        self.env.update(USERPROFILE=str(self.user), HOME=str(self.user), CODEX_HOME=str(self.codex))
+
+    def run_in(self, home, code):
+        """Run code against the bridge module as the bridge in that home would load it."""
+        out = subprocess.run([sys.executable, "-c", "import json, sys, os; import codex_dot_bridge as b\n" + code],
+                             env={**self.env, "CODEX_DOT_BRIDGE_HOME": str(home)}, cwd=Path(bridge.__file__).parent,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip()
+
+    def add(self, name):
+        with mock.patch.dict(os.environ, {"HOME": str(self.user), "USERPROFILE": str(self.user)}), mock.patch.object(bridge, "HOME", self.first):
+            return bridge.add_home(name)
+
+    def test_each_dot_has_its_own_service_port_and_config_block(self):
+        second = self.add("Pookie 2")
+        self.assertEqual(second, self.user / ".codex-dot-bridge-pookie-2")
+        names = "print(json.dumps([b.LAUNCH_LABEL, b.PLIST.name, b.UNIT.name, b.worktrees().name]))"
+        self.assertEqual(json.loads(self.run_in(self.first, names)), [
+            "local.codex-dot-bridge", "local.codex-dot-bridge.plist", "codex-dot-bridge.service", ".codex-dot-bridge-worktrees"])
+        self.assertEqual(json.loads(self.run_in(second, names)), [
+            "local.codex-dot-bridge-pookie-2", "local.codex-dot-bridge-pookie-2.plist", "codex-dot-bridge-pookie-2.service",
+            ".codex-dot-bridge-pookie-2-worktrees"])
+        config = self.codex / "config.toml"
+        config.write_text('model = "gpt-6.3-astra"\n')
+        write = "c = b.load_config(); b.write_codex_config(c); b.write_codex_config(c); print(c['port'])"
+        self.assertEqual(self.run_in(self.first, write).splitlines()[-1], "47321")
+        second.mkdir()
+        (second / "config.json").write_text(json.dumps({"name": "Pookie 2"}))
+        port = int(self.run_in(second, write).splitlines()[-1])
+        self.assertGreater(port, 47321)
+        self.assertEqual(json.loads((second / "config.json").read_text())["port"], port)  # stays the same from now on
+        text = config.read_text()
+        self.assertEqual([text.count(f"[model_providers.{p}]") for p in ("pookie", "pookie-2")], [1, 1])
+        self.assertIn(f"127.0.0.1:{port}/v1", text)
+        self.run_in(self.first, write)  # an update of the first one keeps the second one's block
+        self.run_in(second, "b.write_codex_config(b.load_config(), remove=True)")
+        text = config.read_text()
+        self.assertEqual([text.count(f"[model_providers.{p}]") for p in ("pookie", "pookie-2")], [1, 0])
+        self.assertIn('model = "gpt-6.3-astra"', text)
+
+    def test_ports_of_stopped_and_running_bridges_are_skipped(self):
+        other = self.user / ".codex-dot-bridge-nova"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"name": "Nova", "port": bridge.DEFAULT_PORT + 1}))
+        with contextlib.closing(socket.socket()) as busy, mock.patch.dict(os.environ, {"HOME": str(self.user), "USERPROFILE": str(self.user)}):
+            try:
+                busy.bind(("127.0.0.1", bridge.DEFAULT_PORT + 2))
+                busy.listen()
+            except OSError:
+                pass  # in use already, which is the same case
+            self.assertGreater(bridge.free_port(), bridge.DEFAULT_PORT + 2)
+
+    def test_names_that_clash_are_refused(self):
+        for name, why in (("pookie", "already set up"), ("My worktrees", "worktrees"), ("OpenAI", "reserved"), ("", "1-40")):
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, why):
+                self.add(name)
+        (self.user / ".codex-dot-bridge-pookie-2").mkdir()
+        (self.user / ".codex-dot-bridge-pookie-2/config.json").write_text(json.dumps({"name": "Pookie 2"}))
+        self.assertEqual(self.add("pookie 2").name, ".codex-dot-bridge-pookie-2")  # again: repair or update
+        (self.first / "config.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "first Dot"):
+            self.add("Pookie 3")
+
+    def test_add_starts_setup_again_in_the_new_home(self):
+        with mock.patch.object(bridge.os, "execve", side_effect=SystemExit) as run, mock.patch.object(bridge, "HOME", self.first), \
+                mock.patch.dict(os.environ, {"HOME": str(self.user), "USERPROFILE": str(self.user)}), self.assertRaises(SystemExit):
+            bridge.main(["x", "setup", "--name", "Pookie 2", "--add", "--tunnel-id", "tunnel_x"])
+        self.assertEqual(run.call_args[0][1][2:], ["setup", "--name", "Pookie 2", "--tunnel-id", "tunnel_x"])
+        self.assertEqual(run.call_args[0][2]["CODEX_DOT_BRIDGE_HOME"], str(self.user / ".codex-dot-bridge-pookie-2"))
+        with self.assertRaisesRegex(SystemExit, "name"):
+            bridge.main(["x", "setup", "--add"])
+
+    def test_a_dot_cannot_read_another_dots_folder(self):
+        second = self.user / ".codex-dot-bridge-pookie-2"
+        for folder in (second, self.user / ".codex-dot-bridge-worktrees/app-1/1", self.user / "app"):
+            folder.mkdir(parents=True)
+        (second / "config.json").write_text(json.dumps({"name": "Pookie 2"}))
+        look = (f"u = {str(self.user)!r}\nprint([b.is_secret(u + p) for p in ('/.codex-dot-bridge/config.json', "
+                "'/.codex-dot-bridge-pookie-2/secrets/tunnel-key', '/.codex-dot-bridge-pookie-2/files/a.png', "
+                "'/.codex-dot-bridge-worktrees/app-1/1/a.py', '/app/a.py', '')])")
+        self.assertEqual(self.run_in(self.first, look), "[True, True, True, False, False, False]")
+        self.assertEqual(self.run_in(second, look), "[True, True, False, False, False, False]")
 
 
 class Setup(unittest.TestCase):

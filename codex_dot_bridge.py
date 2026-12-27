@@ -8,10 +8,11 @@ The bridge runs no model. It moves your prompt to your Dot and the Dot's work ba
 Setup: python3 codex_dot_bridge.py setup
 """
 import base64
-import contextlib
 import binascii
+import contextlib
 import datetime as dt
 import difflib
+import errno
 import fnmatch
 import getpass
 import hashlib
@@ -48,9 +49,12 @@ HOME = Path(os.environ.get("CODEX_DOT_BRIDGE_HOME")
             or (_HERE if (_HERE / "config.json").exists() else Path.home() / ".codex-dot-bridge"))
 CODEX_CONFIG = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
 MODELS_CACHE = CODEX_CONFIG.parent / "models_cache.json"
-LAUNCH_LABEL = "local.codex-dot-bridge"
+# One bridge per Dot. The first Dot's home is ~/.codex-dot-bridge; `setup --add` puts each other one in
+# ~/.codex-dot-bridge-<its name>, and that suffix also keeps its service and its block in config.toml apart.
+EXTRA = HOME.name[len(".codex-dot-bridge"):] if re.fullmatch(r"\.codex-dot-bridge-[a-z0-9-]+", HOME.name) else ""
+LAUNCH_LABEL = f"local.codex-dot-bridge{EXTRA}"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LAUNCH_LABEL}.plist"
-UNIT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user/codex-dot-bridge.service"
+UNIT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / f"systemd/user/codex-dot-bridge{EXTRA}.service"
 VERSION = "1.0.0"
 REPO_URL = "https://github.com/Frshashank/codex-dot-bridge"
 TUNNEL_CLIENT = "0.0.23"  # official OpenAI tunnel-client release, checked against these SHA-256 sums
@@ -88,12 +92,18 @@ PARK_S = 600  # a lane's run waits this long after its last task, so the next me
 PARK_WAIT_S = 90  # one wait_next call (tunnel calls end at 120 s; a 90 s call was seen to work live)
 PARK_GAP_S = 10  # a run between two steps (finish_task, then wait_next) still counts as alive for this long
 HANDED_GRACE_S = 90  # a run that got a task from wait_next has this long to start it (seen live: up to ~50 s)
+WAKE_S = 600  # a started task without a word for this long is sent again (seen live: working gaps end within ~10 min)
+PICKUP_WAKE_S = 240  # a task nobody started is sent again after this (seen live: pickups took up to 191 s)
+READ_TOOLS = ("list_files", "search", "read_file")
+STEP_TOOLS = READ_TOOLS + ("edit_file", "write_file", "run_command")
+STEPS_MAX = 20  # steps in one do_steps call
+STEPS_OUTPUT = 400_000  # characters one do_steps call returns before it stops
 RETURN_GRACE_S = 10  # Codex just brought results back and is reattaching: not a Stop (seen live: a 17-min task cancelled)
 HISTORY_ITEMS, HISTORY_TEXT = 16, 1500  # what get_task sends; get_history has the rest, in full
 SKILL_LIMIT = 64 * 1024
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".cache"}
-BLOCK_START = "# >>> codex-dot-bridge (managed by codex_dot_bridge.py; edit config.json instead) >>>"
-BLOCK_END = "# <<< codex-dot-bridge <<<"
+BLOCK_START = f"# >>> codex-dot-bridge{EXTRA} (managed by codex_dot_bridge.py; edit config.json instead) >>>"
+BLOCK_END = f"# <<< codex-dot-bridge{EXTRA} <<<"
 TLS = ssl.create_default_context()
 TLS.minimum_version = ssl.TLSVersion.TLSv1_2
 
@@ -114,7 +124,9 @@ How to do a task (the subagent):
    recent_work_in_this_repo (handoffs from earlier tasks), repo_notes, chat_notes and skills.
    Don't redo work they already cover. get_history pages older chat history.
 2. Do the whole task.
-   Look around with list_files, search and read_file (fast, they run on the relay).
+   Group up to 20 reads, searches and file lists in read_steps. Use do_steps for edits, writes and commands.
+   Put edits and their tests in the same call. Both tools stop at a failure. Resume with the unfinished steps only.
+   For a single step, use the tool itself. Look around with list_files, search and read_file (fast, on the relay).
    Change things with run_command, edit_file and write_file: Codex runs them itself, so the user sees real command
    cells and diffs, under their permission mode. Work only inside this task's project.
    A command still running after timeout_seconds returns a session_id: poll it with command_output. Use tty for
@@ -126,10 +138,17 @@ How to do a task (the subagent):
    found: false may be your own ChatGPT skill: use it if you have it. get_skill loads any skill in skills_available.
 3. Call update_plan for multi-step work and post_update often with one short line. Both stream live into the Codex chat.
    save_note keeps facts for this project (scope repo) or this Codex chat (scope chat).
+   Work in the folder you were given. Don't make git worktrees or branches unless the prompt or the project rules ask
+   for them, and remove a worktree you made before finish_task, once its work is safe in the project.
 4. If you need anything from the user (a clarification, a choice, an approval), ask_user is the only way. For a
    choice, always pass the choices in options: they become buttons in Codex. Don't only list them in the question.
    The question shows in their Codex chat; their reply comes back through wait_next (or as a new event), with this
    question in its history. Never ask the user in this ChatGPT chat, even if they write to you here.
+Before finish_task on a code change: read your own diff like a strict reviewer, handle the edge cases it opens (empty,
+missing, malformed and very large input, errors and timeouts, two at once, a retry), run the project's tests after your
+last edit, and say plainly what you couldn't check. The first finish_task after edits asks you to confirm this.
+If get_task gives progress_so_far, an earlier run already did that part and stopped: check the files, then go on from
+there. Don't start over.
 finish_task takes the result, the evidence (commands run, files changed, test output) and a short summary for the
 next task in this project.
 Follow the project rules from get_task. Never push, publish, deploy or message anyone unless the prompt asks for it.
@@ -197,14 +216,55 @@ def load_config():
         if not cfg.get(key):
             cfg[key] = secrets.token_urlsafe(32)
             changed = True
-    for key, value in (("port", DEFAULT_PORT), ("pickup_timeout_s", 600), ("idle_timeout_s", 3600), ("lanes", LANES)):
+    for key, value in (("port", None), ("pickup_timeout_s", 600), ("idle_timeout_s", 3600), ("lanes", LANES)):
         if key not in cfg:
-            cfg[key] = value
+            cfg[key] = value if key != "port" else free_port() if EXTRA else DEFAULT_PORT
             changed = True
     if changed:
         atomic_write(path, json.dumps(cfg, indent=2).encode())
     apply_names(cfg)
     return cfg
+
+
+def bridge_homes():
+    """The homes of all Dots' bridges on this computer, with their config.json."""
+    found = {}
+    for home in {HOME, *Path.home().glob(".codex-dot-bridge*")}:
+        try:
+            found[home] = json.loads((home / "config.json").read_text())
+        except (OSError, ValueError):  # a worktrees folder, or not set up
+            pass
+    return found
+
+
+def free_port():
+    """A port for one more bridge: not another Dot's (its bridge may be stopped now) and not in use."""
+    taken = {DEFAULT_PORT, *(cfg.get("port") for cfg in bridge_homes().values())}
+    for port in range(DEFAULT_PORT + 1, DEFAULT_PORT + 100):
+        if port not in taken:
+            with contextlib.closing(socket.socket()) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    pass
+    raise SystemExit(f"No free port between {DEFAULT_PORT + 1} and {DEFAULT_PORT + 99}.")
+
+
+def add_home(name):
+    """The home for another Dot's bridge, next to the first one. The same name gives the same home (repair, update)."""
+    if name_problem(name):
+        raise SystemExit(name_problem(name))
+    first = Path.home() / ".codex-dot-bridge"
+    if not (first / "config.json").exists():
+        raise SystemExit("--add is for a second Dot. Set up your first Dot without it.")
+    home = first.with_name(f"{first.name}-{slug(name)}")
+    if home.name.endswith("-worktrees"):  # worktrees() uses this ending
+        raise SystemExit("A Dot's name can't end with 'worktrees'. Pick another name.")
+    for other, cfg in bridge_homes().items():
+        if other != home and slug(cfg.get("provider") or cfg.get("name") or "Dot") == slug(name):
+            raise SystemExit(f"A Dot with the name {name} is already set up in {other}. Give this one another name.")
+    return home
 
 
 def slug(text):
@@ -361,6 +421,12 @@ class Relay:
         self.steers = {}  # job id -> messages the user added in Codex while the Dot worked
         self.steers_told = {}  # job id -> how many of them the Dot has been given
         self.steers_checked = {}  # job id -> how many of them finish_task has shown (a tool result can be skimmed)
+        self.journal = {}  # job id -> what the Dot changed and ran, one line each: a new run goes on from here
+        self.edits = {}  # job id -> {"files": changed code files, "checked": a command ran after the last edit, "asked"}
+        self.woken = {}  # job id -> how often its event was sent again
+        self.quiet_since, self.woken_now = {}, {}  # job id -> last word from the Dot, and wakes since then
+        self.busy = {}  # job id -> tool calls that can still change files
+        self.step_end = threading.local()  # .at: when the running do_steps call must be over
         self.parked = {}  # lane -> {"gen", "waiting", "last"}: the lane's run waiting in wait_next for its next task
         HOME.mkdir(mode=0o700, exist_ok=True)
         self.closed = False
@@ -417,14 +483,16 @@ class Relay:
         job["context"] = json.loads(job["context"])
         return job
 
-    def _add(self, job_id, kind, text):
+    def _add(self, job_id, kind, text, touch=True):
         self.db.execute("INSERT INTO updates (job, kind, text, ts) VALUES (?,?,?,?)", (job_id, kind, text, now()))
-        self.db.execute("UPDATE jobs SET touched=? WHERE id=?", (now(), job_id))
+        if touch:
+            self.db.execute("UPDATE jobs SET touched=? WHERE id=?", (now(), job_id))
         self.cond.notify_all()
 
     def _end(self, job_id, state, kind, text, wake=True):
         self.db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job_id))
-        self.returned.pop(job_id, None)
+        for kept in (self.returned, self.journal, self.edits, self.woken, self.quiet_since, self.woken_now):
+            kept.pop(job_id, None)
         for call in self.calls.values():  # the Dot must not wait on a turn that is over
             if call["job"] == job_id and call["state"] != "done":
                 call.update(state="done", result={"error": "This task ended in Codex. Stop working on it."})
@@ -569,22 +637,33 @@ class Relay:
         threading.Thread(target=self.deliver, args=(job_id,), daemon=True).start()
         return job_id, True
 
-    def deliver(self, job_id):
+    def wake(self, job_id, minutes):
+        """Send a task's event again: the run that had it is gone, or it never reached one. ChatGPT runs a subscription's
+        events one after another, so if the first run still works, the second one finds the task finished."""
         with self.cond:
             job = self.job(job_id)
+            if not job or job["state"] not in OPEN:
+                return
+            count = self.woken[job_id] = self.woken.get(job_id, 0) + 1
+            self._add(job_id, "thinking", f"No word from {NAME} for {minutes} min. Sending it the task again. If {NAME} waits "
+                      "for an approval in ChatGPT, allow it there.", touch=False)
+        ok = self.send_event(job, f"evt_{job_id}_{count}")
+        log("wake", job=job_id, count=count, state=job["state"], ok=int(bool(ok)))
+
+    def send_event(self, job, event_id):
+        """Send the event for a task. True: sent. False: every try failed. None: nobody takes this lane."""
+        job_id = job["id"]
+        with self.cond:
             subs = self.live_subs()
             prev = self.db.execute("SELECT id FROM jobs WHERE session=? AND created<? ORDER BY created DESC LIMIT 1",
                                    (job["session"], job["created"])).fetchone()
         data = {"job_id": job_id, "session_id": job["session"] or "", "project": Path(job["root"] or job["cwd"] or "/").name or "/",
                 "previous_job_id": prev[0] if prev else "", "lane": job["lane"], "fresh": bool(job["fresh"])}
-        event = {"eventId": "evt_" + job_id, "name": EVENT, "timestamp": iso(job["created"]), "data": data, "cursor": None}
+        event = {"eventId": event_id, "name": EVENT, "timestamp": iso(job["created"]), "data": data, "cursor": None}
         # The lane's own subscription if it has one, else one that takes every lane.
         subs = [s for s in subs if s[4] == job["lane"]] or [s for s in subs if s[4] is None]
         if not subs:
-            with self.cond:
-                self._end(job_id, "failed", "error", f"No {NAME} subscription takes lane {job['lane']}. Ask {NAME} to subscribe "
-                          f"with lane {job['lane']}, or once without a lane to take every lane.")
-            return
+            return None
         ok = False
         for sub_id, url, secret, _, _ in subs:
             for attempt, delay in enumerate((0,) + tuple(self.retry_delays)):
@@ -602,9 +681,19 @@ class Relay:
                         break
                     if exc.status == 413 or (exc.status and 400 <= exc.status < 500 and exc.status != 429):
                         break
+        return ok
+
+    def deliver(self, job_id):
+        with self.cond:
+            job = self.job(job_id)
+        ok = self.send_event(job, "evt_" + job_id)
         with self.cond:
             job = self.job(job_id)
             if job["state"] != "queued":
+                return
+            if ok is None:
+                self._end(job_id, "failed", "error", f"No {NAME} subscription takes lane {job['lane']}. Ask {NAME} to subscribe "
+                          f"with lane {job['lane']}, or once without a lane to take every lane.")
                 return
             if ok:
                 log("delivered", job=job_id, lane=job["lane"], s=round(now() - job["created"], 1))
@@ -654,7 +743,9 @@ class Relay:
     def native_call(self, job, kind, payload, wait=None, **extra):
         call_id = "pk_" + secrets.token_hex(8)
         with self.cond:
-            for cid in [c for c, v in self.calls.items() if v["state"] == "done" and now() - v["created"] > 3600]:
+            self.open_job(job["id"])
+            for cid in [c for c, v in self.calls.items() if v["state"] == "done" and now() - v["created"] > 3600
+                        and not (v.get("collect") and self.job(v["job"])["state"] in OPEN)]:
                 del self.calls[cid]
             self.calls[call_id] = {"id": call_id, "job": job["id"], "kind": kind, "payload": payload, "extra": extra,
                                    "state": "pending", "result": None, "created": now(), "sent": None, "batch": None}
@@ -668,12 +759,20 @@ class Relay:
             call = self.calls.get(call_id) if isinstance(call_id, str) else None
             if not call or call["job"] != job_id:
                 raise ToolError("No call with that call_id in this task.")
-            limit = self.cfg.get("native_wait_s", NATIVE_WAIT_S)
+            limit = self.time_left()
             self.cond.wait_for(lambda: call["state"] == "done", timeout=min(limit, wait) if wait is not None else limit)
             if call["state"] != "done":
+                call["collect"] = True
                 return {"running": True, "call_id": call_id,
                         "note": "Codex is still on this (a slow command or an approval). Call wait_call with this call_id."}
+            call.pop("collect", None)
             return call["result"]
+
+    def time_left(self):
+        """How long this tool call may still take: all steps of a do_steps call share one limit."""
+        limit = self.cfg.get("native_wait_s", NATIVE_WAIT_S)
+        end = getattr(self.step_end, "at", None)
+        return limit if end is None else max(min(limit, end - now()), 1)
 
     def finish_call(self, call, raw):
         """Turn what Codex returned into the result the Dot gets."""
@@ -764,6 +863,15 @@ class Relay:
             if not job or job["state"] not in OPEN:
                 return
             idle = now() - job["touched"]
+            started = job["state"] == "active"
+            every = self.cfg.get("wake_s", WAKE_S) if started else self.cfg.get("pickup_wake_s", PICKUP_WAKE_S)
+            if self.quiet_since.get(job_id) != job["touched"]:  # the Dot worked since: count from the start again
+                self.quiet_since[job_id], self.woken_now[job_id] = job["touched"], 0
+            at_codex = any(c["job"] == job_id and c["state"] != "done" for c in self.calls.values())  # Codex's turn, not its
+            if ((started or job["delivery"] == "sent") and not at_codex and idle > every * (self.woken_now[job_id] + 1)
+                    and idle < self.cfg["idle_timeout_s" if started else "pickup_timeout_s"]):
+                self.woken_now[job_id] += 1
+                threading.Thread(target=self.wake, args=(job_id, round(idle / 60)), daemon=True).start()
             if job["state"] == "queued" and job["delivery"] == "sent" and idle > self.cfg["pickup_timeout_s"]:
                 self._end(job_id, "expired", "error", f"{NAME} got the task but didn't start within "
                           f"{self.cfg['pickup_timeout_s'] // 60} min. Open {NAME} in ChatGPT to check it, then send again.")
@@ -892,17 +1000,24 @@ class Relay:
 
     def tool(self, name, args):
         job_id = args.get("job_id") if isinstance(args, dict) else None
-        if name == "finish_task":
+        writing = name in (*CHANGES_FILES, "wait_call")
+        if writing:
             with self.cond:
-                added = (self.steers.get(job_id) or [])[self.steers_checked.get(job_id, 0):]
-                if added:  # the user said more while the Dot worked; don't let the answer skip it
-                    self.steers_told[job_id] = self.steers_checked[job_id] = len(self.steers[job_id])
-                    raise ToolError("Not finished yet: the user added this in Codex while you worked: "
-                                    + json.dumps(added, ensure_ascii=False) + ". If you haven't done all of it, "
-                                    "do it now. Then call finish_task again.")
-        out = self._tool(name, args)
+                self.open_job(job_id)
+                self.busy[job_id] = self.busy.get(job_id, 0) + 1
+        try:
+            out = self._tool(name, args)
+            self.note_step(job_id, name, args, out)
+        finally:
+            if writing:
+                with self.cond:
+                    self.busy[job_id] -= 1
+                    if not self.busy[job_id]:
+                        del self.busy[job_id]
         with self.cond:
             job = self.job(job_id) if isinstance(job_id, str) else None
+            if job and job["state"] == "active" and name in (*READ_TOOLS, "read_steps", "do_steps", "get_skill", "get_history"):
+                self.db.execute("UPDATE jobs SET touched=? WHERE id=?", (now(), job_id))
             if job and isinstance(out, dict) and "_image" not in out:  # every result names its project
                 out = {**out, "project": Path(job["root"] or "/").name}
             added = self.steers.get(job_id) or []
@@ -911,6 +1026,113 @@ class Relay:
                 out = {**out, "user_added": added[told:]}
                 self.steers_told[job_id] = len(added)
         return out
+
+    def note_step(self, job_id, name, args, out):
+        """Remember what a step changed or ran: for a new run, and for the check before finish_task."""
+        if name not in ("run_command", "command_output", "wait_call", "edit_file", "write_file") or out.get("error"):
+            return
+        with self.cond:
+            job = self.job(job_id)
+            if not job or job["state"] != "active":
+                return
+            lines, edits = self.journal.setdefault(job_id, []), self.edits.setdefault(job_id, {"files": [], "checked": True})
+            if name in ("edit_file", "write_file"):
+                path = str(args.get("path"))
+                lines.append(f"{'edited' if name == 'edit_file' else 'wrote'} {path}")
+                if not out.get("unchanged") and Path(path).suffix.lower() not in (".md", ".txt", ".rst"):
+                    edits.update(checked=False, asked=False, failed=False)
+                    if path not in edits["files"]:
+                        edits["files"].append(path)
+            elif name == "run_command":
+                code = "still running" if out.get("running") else f"exit {out.get('exit_code')}"
+                lines.append(f"$ {args['command'].strip()[:300]} -> {code}")
+            if name in ("command_output", "wait_call") and out.get("exit_code") is not None:
+                lines.append(f"{name} -> exit {out['exit_code']}")
+            if out.get("running") and "session_id" in out:
+                lines.append(f"Poll with command_output: {out['session_id']}")
+            if out.get("exit_code") is not None:
+                edits.update(checked=True, failed=out["exit_code"] != 0 or bool(out.get("timed_out")))
+            del lines[:-80]
+
+    def check_before_finish(self, job_id):
+        """The first finish_task after code edits comes back once with a checklist."""
+        if self.busy.get(job_id):
+            raise ToolError("A tool is still running. Wait for it before finishing.")
+        for call in self.calls.values():
+            if call["job"] == job_id and call.get("collect"):
+                raise ToolError(f"Get the outstanding result with wait_call and call_id {call['id']} before finishing.")
+        added = (self.steers.get(job_id) or [])[self.steers_checked.get(job_id, 0):]
+        if added:  # the user said more while the Dot worked; don't let the answer skip it
+            self.steers_told[job_id] = self.steers_checked[job_id] = len(self.steers[job_id])
+            raise ToolError("Not finished yet: the user added this in Codex while you worked: "
+                            + json.dumps(added, ensure_ascii=False) + ". If you haven't done all of it, "
+                            "do it now. Then call finish_task again.")
+        edits = self.edits.get(job_id)
+        if not edits or not edits["files"] or edits.get("asked"):
+            return
+        edits["asked"] = True
+        files = ", ".join(edits["files"][:30])
+        warning = ""
+        if edits.get("failed"):
+            warning = "The last command failed. "
+        elif not edits["checked"]:
+            warning = "No command ran after your last edit, so this version is untested. "
+        raise ToolError(
+            f"Not finished yet: check your work once. You changed {files}. "
+            + warning
+            + "1) Read your diff (git diff, and new files) as a strict reviewer: does it do everything the prompt asks, and only "
+              "that? 2) Walk the edge cases: empty, missing, malformed and very large input, each call failing, timeouts, two at "
+              "once, a retry. Fix what breaks. 3) Run the project's tests that cover the change after your last edit. Then call "
+              "finish_task again, with the real test output and what you couldn't check.")
+
+    def do_steps(self, args, tools=STEP_TOOLS):
+        """Several steps in one call, in order. Stops at the first one that fails or still runs."""
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= STEPS_MAX or not all(
+                isinstance(s, dict) and s.get("tool") in tools for s in steps):
+            raise ToolError(f"steps must be 1 to {STEPS_MAX} objects, each with a tool: {', '.join(tools)}.")
+        with self.cond:
+            self.open_job(args.get("job_id"))
+        results, size, why = [], 0, None
+        self.step_end.at = now() + self.cfg.get("native_wait_s", NATIVE_WAIT_S)
+        try:
+            for step in steps:
+                with self.cond:
+                    job_id = args["job_id"]
+                    if len(self.steers.get(job_id, [])) > self.steers_told.get(job_id, 0):
+                        why = "the user sent new instructions"
+                        break
+                left = self.step_end.at - now()
+                if left < min(15, self.cfg.get("native_wait_s", NATIVE_WAIT_S) / 2):
+                    why = "this call ran out of time"
+                    break
+                name = step["tool"]
+                given = {k: v for k, v in step.items() if k != "tool"}
+                timeout = given.get("timeout_seconds", 60)
+                if name == "run_command" and type(timeout) is int and 1 <= timeout <= 110:
+                    given["timeout_seconds"] = max(1, min(timeout, int(left) - 10))
+                given["job_id"] = args["job_id"]
+                try:
+                    out = getattr(self, name)(given)
+                    if "_image" in out:
+                        raise ToolError("Read images with read_file, not in do_steps.")
+                except ToolError as exc:
+                    out = {"error": str(exc)}
+                self.note_step(args["job_id"], name, given, out)
+                results.append({"step": len(results) + 1, "tool": name, **out})
+                size += len(encode(out))
+                if out.get("error") or out.get("exit_code") not in (None, 0) or out.get("timed_out"):
+                    why = f"step {len(results)} failed"
+                elif out.get("running"):
+                    why = f"step {len(results)} is still running"
+                elif size > STEPS_OUTPUT:
+                    why = "the results got too long"
+                if why:
+                    break
+        finally:
+            self.step_end.at = None
+        rest = len(steps) - len(results)
+        return {"results": results, **({"not_run": rest, "note": f"The last {rest} step(s) didn't run: {why}."} if rest else {})}
 
     def _tool(self, name, args):
         if not isinstance(args, dict):
@@ -936,9 +1158,13 @@ class Relay:
                 repo_notes = latest("notes WHERE root=?", (job["root"],), 50)
                 chat_notes = latest("notes WHERE session=? AND root IS NULL", (job["session"],), 30) if job["session"] else []
                 work = latest("work WHERE root=? AND job<>?", (job["root"], job_id), 5)
+                progress = list(self.journal.get(job_id) or [])
+                progress.extend(f"Collect with wait_call: {c['id']}" for c in self.calls.values()
+                                if c["job"] == job_id and c.get("collect"))
             older = len(job["context"].get("full_history") or []) - len(ctx.get("history") or [])
             return {"job_id": job_id, "cwd": job["cwd"], "repo_root": job["root"], "lane": job["lane"],
                     "fresh": bool(job["fresh"]), **ctx, "older_history_items": max(older, 0),
+                    **({"progress_so_far": progress} if progress else {}),
                     "recent_work_in_this_repo": work, "repo_notes": repo_notes, "chat_notes": chat_notes,
                     "skills_available": [k["name"] for k in job["context"].get("skills") or []],
                     **({"start_subagent_with": self.cfg["subagent"]} if self.cfg.get("subagent") else {}),
@@ -967,6 +1193,14 @@ class Relay:
                 raise ToolError("summary must be a non-empty string.")
             with self.cond:
                 job = self.open_job(job_id)
+                if name == "finish_task":
+                    self.check_before_finish(job_id)
+                edits = self.edits.get(job_id) or {}
+                if name == "finish_task" and edits.get("files") and edits.get("failed"):
+                    text = f"{text[:ANSWER_LIMIT]}\n\n(Codex Dot Bridge: the last command failed. Check the output.)"
+                elif name == "finish_task" and edits.get("files") and not edits["checked"]:
+                    text = (f"{text[:ANSWER_LIMIT]}\n\n(Codex Dot Bridge: no command ran after the last edit, so the final "
+                            "version is untested.)")
                 if name == "finish_task":  # the handoff the next task in this repo starts from
                     note = (summary or text.splitlines()[0]).strip()[:1000]
                     self.db.execute("INSERT INTO work (root, job, text, ts) VALUES (?,?,?,?)",
@@ -1030,9 +1264,11 @@ class Relay:
             with self.cond:
                 self.open_job(job_id)
             return self.wait_call(job_id, args.get("call_id"))
+        if name == "read_steps":
+            return self.do_steps(args, READ_TOOLS)
         handlers = {"run_command": self.run_command, "command_output": self.command_output, "read_file": self.read_file,
                     "write_file": self.write_file, "edit_file": self.edit_file, "search": self.search,
-                    "list_files": self.list_files}
+                    "list_files": self.list_files, "do_steps": self.do_steps}
         if name in handlers:
             return handlers[name](args)
         raise ToolError(f"Unknown tool {name}.")
@@ -1089,7 +1325,7 @@ class Relay:
             if tty:
                 payload["tty"] = True
             # hard: the whole tool call must end before the tunnel's 120 s; soft: when to stop polling the command
-            limit = self.cfg.get("native_wait_s", NATIVE_WAIT_S)
+            limit = self.time_left()
             hard = now() + limit
             soft = now() + min(timeout, limit - 10)
             result = self.native_call(job, "command", payload, wait=limit)
@@ -1281,7 +1517,7 @@ class Relay:
         if pattern:
             names = [n for n in names if fnmatch.fnmatch(n, pattern) or fnmatch.fnmatch(Path(n).name, pattern)]
         # Never list or search the bridge's secrets: not below a parent folder, and not through a symlink.
-        risky = any(inside(p, root.resolve()) for p in (HOME.resolve(), CODEX_CONFIG.parent.resolve()))
+        risky = any(inside(p, root.resolve()) for p in (HOME.resolve(), CODEX_CONFIG.parent.resolve(), Path.home().resolve()))
         names = [n for n in names if not ((risky or os.path.islink(root / n)) and is_secret(root / n))]
         return root, names
 
@@ -1309,7 +1545,7 @@ class Relay:
         except re.error as exc:
             raise ToolError(f"Bad regular expression: {exc}. Set literal to search for the exact text.")
         root, names = self.files_under(job, args)
-        matches, searched, stop = [], 0, now() + 60
+        matches, searched, stop = [], 0, now() + min(60, self.time_left())
         for name in names:
             if len(matches) >= limit or now() > stop:
                 break
@@ -1364,6 +1600,18 @@ def _schema(props, required=()):
 JOB = {"type": "string", "pattern": "^[0-9a-f]{24}$", "description": "job_id from the event"}
 STR = {"type": "string"}
 GLOB = {"type": "string", "description": "Filter like '*.py' or 'src/*.ts' (matches the path or the file name)."}
+def step_schema(tools):
+    props = {"tool": {"type": "string", "enum": list(tools)}, "path": STR, "glob": GLOB, "pattern": STR,
+             "literal": {"type": "boolean"}, "case_insensitive": {"type": "boolean"},
+             "max_results": {"type": "integer", "minimum": 1, "maximum": 5000}, "offset": {"type": "integer", "minimum": 1},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 5000}}
+    if tools == STEP_TOOLS:
+        props.update(old_string=STR, new_string=STR, replace_all={"type": "boolean"}, content=STR, command=STR,
+                     cwd=STR, timeout_seconds={"type": "integer", "minimum": 1, "maximum": 110}, justification=STR)
+    return _schema({"job_id": JOB, "steps": {"type": "array", "minItems": 1, "maxItems": STEPS_MAX,
+                                              "items": _schema(props, ["tool"])}}, ["job_id", "steps"])
+
+
 TOOLS = [
     ("list_tasks", "List Codex turns waiting for you or in progress.", _schema({}), True),
     ("get_task", "Start a task: returns the prompt, cwd, project rules, recent chat history (with earlier tool calls "
@@ -1398,6 +1646,10 @@ TOOLS = [
     ("read_file", "Read a text file (by lines) or an image on the user's computer. Relative paths use the task's cwd.",
      _schema({"job_id": JOB, "path": STR, "offset": {"type": "integer", "minimum": 1},
               "limit": {"type": "integer", "minimum": 1, "maximum": 5000}}, ["job_id", "path"]), True),
+    ("read_steps", "List, search and read files in one read-only call. Use each tool's arguments without job_id. "
+                   "Runs up to 20 steps in order and stops on failure.", step_schema(READ_TOOLS), True),
+    ("do_steps", "Run up to 20 steps in order. Use each tool's arguments without job_id. Stops at the first step "
+                 "that fails or still runs. All steps share about 100 seconds.", step_schema(STEP_TOOLS), False),
     ("run_command", "Run a shell command in the task's cwd (or cwd). Codex runs it as a command cell under the "
                     "user's permission mode. If it is still running after timeout_seconds you get running + "
                     "session_id: poll it with command_output. Set justification to ask the user to run it outside "
@@ -1432,6 +1684,11 @@ TOOLS = [
                     "handoff the next task in this project starts from: what changed, what is left.",
      _schema({"job_id": JOB, "answer": STR, "summary": {"type": "string", "maxLength": 1000}}, ["job_id", "answer"]), False),
 ]
+# What ChatGPT may ask the user about. Progress lines, plans and answers only show text in Codex; a command can do anything.
+RUNS_COMMANDS = ("do_steps", "run_command", "command_output")
+CHANGES_FILES = RUNS_COMMANDS + ("edit_file", "write_file")
+
+
 def event_def():
     return {
     "name": EVENT,
@@ -1458,7 +1715,11 @@ def mcp(relay, message):
     try:
         if not isinstance(params, dict):
             raise RpcError(-32602, "Invalid params")
-        if method in ("initialize", "server/discover", "tools/list"):
+        meta = params.get("_meta")
+        client = params.get("clientInfo") or (meta.get("io.modelcontextprotocol/clientInfo") if isinstance(meta, dict) else None)
+        # tunnel-client says hello itself at every start: that isn't ChatGPT.
+        probe = isinstance(client, dict) and client.get("name") == "tunnel-client"
+        if method in ("initialize", "server/discover", "tools/list") and not probe:
             relay.mark("chatgpt_seen")
         if method == "initialize":
             v = params.get("protocolVersion")
@@ -1471,7 +1732,8 @@ def mcp(relay, message):
             reply["result"] = {}
         elif method == "tools/list":
             reply["result"] = {"tools": [{"name": n, "description": d, "inputSchema": s,
-                                          "annotations": {"readOnlyHint": ro, "openWorldHint": False}} for n, d, s, ro in TOOLS]}
+                                          "annotations": {"readOnlyHint": ro, "destructiveHint": n in CHANGES_FILES,
+                                                          "openWorldHint": n in RUNS_COMMANDS}} for n, d, s, ro in TOOLS]}
         elif method == "tools/call":
             name, started = params.get("name"), time.monotonic()
             args = params.get("arguments") or {}
@@ -1593,10 +1855,15 @@ def project_root(cwd):
 
 
 def is_secret(path):
-    """The bridge's own folder (except files the user attached in Codex) and Codex's auth.json and config.toml."""
+    """Every bridge's own folder (except files the user attached in Codex) and Codex's auth.json and config.toml."""
     real = Path(path).resolve()
     if inside(real, HOME.resolve()) and not inside(real, (HOME / "files").resolve()):
         return True
+    home = Path.home().resolve()
+    if real != home and inside(real, home):  # another Dot's bridge
+        other = home / real.relative_to(home).parts[0]
+        if other.name.startswith(".codex-dot-bridge") and other != HOME.resolve() and (other / "config.json").exists():
+            return True
     return real in (CODEX_CONFIG.parent.resolve() / "auth.json", CODEX_CONFIG.resolve())
 
 
@@ -2129,6 +2396,13 @@ def serve():
     stop = threading.Event()
     threading.Thread(target=supervise_tunnel, args=(cfg, cfg["port"], stop), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    if os.name == "nt":
+        def watch_stop():
+            while not stop.wait(0.2):
+                if (HOME / "stop-request").exists():
+                    server.shutdown()
+                    return
+        threading.Thread(target=watch_stop, daemon=True).start()
     log("serve", port=cfg["port"])
     try:
         server.serve_forever()
@@ -2136,6 +2410,7 @@ def serve():
         pass
     finally:
         stop.set()
+        server.server_close()
         time.sleep(0.5)
 
 
@@ -2185,7 +2460,8 @@ description: {description}
 
 Delegate only when the user asks for {name} or their Dot to do work. Match natural phrasing regardless of case.
 Ignore quoted examples, mentions in files, questions about the skill and requests to avoid delegation.
-If the user has several Dots and the intended one is unclear, ask which one to use.
+The user can have several Dots, and each one has its own `$<name>-subagent` skill and its own commands. Match the full
+name: a Dot named "{name} 2" isn't {name}. If the intended Dot is unclear, ask which one to use.
 
 {name} is the user's ChatGPT Dot, reached through Codex Dot Bridge. Its work doesn't use the user's Codex usage, so let
 {name} do the work: reading code, writing code, running tests. Your job is to plan, hand off, wait and review. Don't
@@ -2208,10 +2484,13 @@ write the code yourself.
    ```sh
    {cli} wait <task ID> <task ID>
    ```
+   For independent tasks with no follow-up until all finish, use `wait --all <task ID> <task ID>`. It prints each
+   result as it arrives. Exit 1 means a task failed or stopped. Exit 124 means time ran out. Wait again for pending IDs.
    Give this command a long timeout (at least 25 minutes). If it prints "Still running", run it again.
 4. Review the finished task: read the diff and run the tests. If something is wrong, start a new task in the same
    folder that says exactly what to fix. Go back to step 3 until none of your tasks is left.
-5. Tell the user what was done and what you checked.
+5. If you used worktrees, run `{cli} worktrees`. Apply or drop every one of yours: you aren't done before that.
+6. Tell the user what was done and what you checked.
 
 ## When a task doesn't end with "done"
 
@@ -2223,14 +2502,43 @@ write the code yourself.
 
 ## Several tasks at once
 
-Up to 6 tasks run at the same time when they are in different project folders (for example, separate git worktrees).
-Tasks in the same folder run one after another. A follow-up in the same folder starts fast, because {name} still has
-that project open.
+Up to 6 tasks run at the same time when they are in different folders. Tasks in the same folder run one after another.
+A follow-up in the same folder starts fast, because {name} still has that project open.
+
+Use the project folder by default. Use a worktree only when two or more tasks must work in the same git repo at the same
+time and don't change the same files. Put small or related tasks (research questions too) in one task instead.
+
+Never run `git worktree add` or make a branch for a task. Add `--worktree`, and the bridge makes the folder:
+```sh
+{cli} delegate --worktree --cwd "<project folder>" <<'END_OF_TASK'
+<the task>
+END_OF_TASK
+```
+
+- The worktree holds the project's last commit only: no uncommitted changes, and no ignored files such as
+  `node_modules`, `.venv` or `.env`. If the tests need packages, say in the task how to install them.
+- Review the work in the worktree folder that `wait` prints. For a fix, start the next task with `--cwd` set to that
+  folder, without `--worktree`.
+- Work is good: `{cli} apply <task ID>`. It puts the changes in the project folder, uncommitted, and removes the
+  worktree. Apply one task at a time, then run the project's tests.
+- Work isn't needed: `{cli} drop <task ID>`. It removes the worktree without using its changes.
+- `wait` removes the worktree itself when a task is done and left no files in it.
+- A project has at most 6 worktrees. Apply or drop finished ones before you start more.
+- New worktrees don't see applied work until it's committed. If the user doesn't want commits, do the next tasks in the
+  project folder.
+
+## With another Dot
+
+When the user asks for several Dots, load each one's skill and split the work into independent tasks. A task ID belongs
+to the Dot that started it, so use that skill's commands to wait, cancel, apply and drop. Run one `wait` per Dot at the
+same time if you can. The Dots don't know about each other: never let two of them work in the same folder at the same
+time. Give each one its own folder, or use `--worktree`. To have one Dot check another's work, wait for the first one
+to finish, then start the review in the same folder and say it is a review.
 
 ## Sandbox
 
 These commands run outside the Codex sandbox, because `delegate` starts another Codex session and they keep their
-records in {home}. Ask to run them outside the sandbox. The task itself runs in Codex's workspace-write sandbox (the
+records in {home} and worktrees in {trees}. Ask to run them outside the sandbox. The task itself runs in Codex's workspace-write sandbox (the
 project folder, no network) unless the user's config.toml sets a sandbox_mode. In that sandbox `.git` is read-only,
 so {name} can change files but can't commit: you commit after your review, if the user wants commits.
 """
@@ -2264,7 +2572,7 @@ def write_skill(remove=False):
                    f'"use my Dot", "use my Dot’s subagents" or ${PROVIDER}-subagent to hand off coding tasks. '
                    'Skip generic subagent requests, mentions and negated requests.')
     atomic_write(skill, SKILL_TEXT.format(provider=PROVIDER, name=NAME, description=json.dumps(description, ensure_ascii=False),
-                                         cli=cli(), home=HOME, mark=SKILL_MARK)
+                                         cli=cli(), home=HOME, trees=worktrees(), mark=SKILL_MARK)
                  .encode(), 0o644)
     return True
 
@@ -2288,7 +2596,281 @@ def user_sandbox():
     return bool(re.search(r"(?m)^[ \t]*sandbox_mode[ \t]*=", re.split(r"(?m)^[ \t]*\[", text)[0]))
 
 
-def delegate(task, cwd, cfg=None):
+def worktrees():
+    """Where delegate --worktree works. Not inside HOME: the Dot may not read the bridge's own folder."""
+    return HOME.resolve().with_name(HOME.resolve().name + "-worktrees")
+
+
+def git(folder, *args, **kw):
+    return subprocess.run(["git", "-C", str(folder), *map(str, args)], stdin=subprocess.DEVNULL, umask=USER_UMASK,
+                          stdout=kw.pop("stdout", subprocess.PIPE), stderr=subprocess.PIPE, **kw)
+
+
+def said(done):
+    text = (done.stderr or done.stdout or b"").decode(errors="replace").strip()
+    return f"{text}\n{OUTSIDE}" if re.search("not permitted|ermission denied|ead-only file system", text) else text
+
+
+def cannot_write(error):
+    return error.errno in (errno.EACCES, errno.EPERM, errno.EROFS)  # what a sandbox answers
+
+
+@contextlib.contextmanager
+def pool_lock(pool):
+    """One command at a time adds, applies or removes worktrees of a project."""
+    pool.mkdir(parents=True, exist_ok=True)
+    with open(pool / "lock", "a+b") as held:
+        if os.name == "nt":
+            import msvcrt
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+
+def tree_records():
+    """(worktree, its record) for every worktree the bridge made and has not removed."""
+    found = []
+    for path in sorted(worktrees().glob("*/*.json")):
+        try:
+            found.append((path.with_suffix(""), json.loads(path.read_text())))
+        except (OSError, ValueError):  # removed just now
+            pass
+    return found
+
+
+def worktree_of(folder):
+    """(worktree, its record) for a folder in one of the bridge's worktrees, else (None, None)."""
+    return next(((tree, record) for tree, record in tree_records() if inside(folder, tree)), (None, None))
+
+
+def add_worktree(folder, task_id):
+    """A worktree of the folder's repo at its last commit, for one task. The paths are reused (<repo>/1 to 6), so the
+    project never fills the disk or the lanes, and no branch is made. Returns the folder to work in."""
+    if worktree_of(folder)[0]:
+        raise SystemExit(f"{folder} is already a worktree of the bridge. Leave out --worktree.")
+    project = Path(project_root(str(folder)))
+    head = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    if head.returncode:
+        raise SystemExit(f"--worktree needs a git repo with a commit, and {project} isn't one. Leave out --worktree.")
+    base = head.stdout.decode().strip()
+    if re.search(rb"(?m)^160000 ", git(project, "ls-tree", "-r", base).stdout):  # git doesn't track work inside them
+        raise SystemExit(f"{project} has git submodules, which --worktree doesn't support. Leave out --worktree.")
+    pool = worktrees() / f"{slug(project.name)}-{hashlib.sha256(str(project).encode()).hexdigest()[:8]}"
+    with pool_lock(pool):
+        for tree in (pool / str(n) for n in range(1, LANES + 1)):
+            if tree.with_suffix(".json").exists() and not dict(tree_records()).get(tree, {}).get("removing"):
+                continue
+            if tree.exists() and not clear_folder(tree, project):
+                continue
+            record = {"id": task_id, "project": str(project), "base": base}
+            atomic_write(tree.with_suffix(".json"), json.dumps(record).encode())
+            made = git(project, "worktree", "add", "--force", "--detach", tree, base)
+            work = tree / folder.relative_to(project)
+            if made.returncode or not work.is_dir():
+                remove_worktree(tree, project)
+                raise SystemExit(f"git couldn't make the worktree: {said(made)}" if made.returncode else
+                                 f"{folder} isn't in the last commit of {project}. Commit it, or leave out --worktree.")
+            return work
+    raise SystemExit(f"All {LANES} worktrees of {project} are in use. Apply or drop one first:\n{open_worktrees(project)}")
+
+
+def clear_folder(tree, project):
+    """Delete a worktree's folder. True if it is gone."""
+    git(project, "worktree", "remove", "--force", "--force", tree)
+    if tree.exists():  # git no longer knows it, the project is gone, or a folder in it is read-only (module caches)
+        for folder, names, _ in os.walk(tree):
+            for path in [folder, *(os.path.join(folder, n) for n in names)]:  # before os.walk goes into them
+                if not os.path.islink(path):
+                    with contextlib.suppress(OSError):
+                        os.chmod(path, 0o700)
+        shutil.rmtree(tree, ignore_errors=True)
+        git(project, "worktree", "prune")
+    return not tree.exists()
+
+
+def remove_worktree(tree, project):
+    """Only with pool_lock held. The record goes last, and says "removing" first: if this is stopped halfway, the missing
+    files must never count as files the task deleted."""
+    try:
+        record = json.loads(tree.with_suffix(".json").read_text())
+        atomic_write(tree.with_suffix(".json"), json.dumps({**record, "removing": True}).encode())
+        if clear_folder(tree, project):
+            tree.with_suffix(".json").unlink()
+            return
+    except OSError:
+        pass
+    raise SystemExit(f"Couldn't remove {tree}. {OUTSIDE}")
+
+
+def tree_tasks(record):
+    """The delegated tasks that worked in this worktree since it was made."""
+    found = []
+    for path in (HOME / "delegated").glob("*/meta.json"):
+        meta = json.loads(path.read_text())
+        if meta.get("worktree") == record["id"]:
+            found.append((meta["started"], path.parent))
+    return [box for _, box in sorted(found)]
+
+
+def open_worktrees(project=None):
+    lines = []
+    for tree, record in tree_records():
+        if project in (None, Path(record["project"])):
+            boxes = tree_tasks(record)
+            state = ("half removed, drop it" if record.get("removing") else
+                     "running" if any(not _outcome(b) for b in boxes) else "ended")
+            lines.append(f"{tree}: task {boxes[-1].name if boxes else record['id']} ({state}), from {record['project']}")
+    return "\n".join(lines)
+
+
+@contextlib.contextmanager
+def finished_tree(task_id):
+    """(box, worktree, record) of a task whose worktree is still there and idle, with the project locked."""
+    box = HOME / "delegated" / task_id
+    known = (box / "meta.json").exists()
+    # A delegate stopped halfway has a worktree and no meta.json. An ID, not the path: a newer task may use the path.
+    use = json.loads((box / "meta.json").read_text()).get("worktree") if known else task_id
+    find = lambda: next(((t, r) for t, r in tree_records() if r["id"] == use), (None, None))  # noqa: E731
+    tree, record = find()
+    with pool_lock(tree.parent) if tree else contextlib.nullcontext():
+        tree, record = find()  # again: another command may just have removed it
+        if not tree:
+            raise SystemExit(f"Task {task_id} has no worktree: it ran in the project folder, or its worktree was removed."
+                             if known else f"No task {task_id}.")
+        running = [b.name for b in tree_tasks(record) if not _outcome(b)]
+        if running:
+            raise SystemExit(f"Task {', '.join(running)} still runs in {tree}. Wait for it or cancel it first.")
+        box.mkdir(parents=True, exist_ok=True)
+        yield box, tree, record
+
+
+def is_worktree(tree):
+    """False if its .git is gone: git would then work on a repo above it, such as one in the home folder."""
+    top = git(tree, "rev-parse", "--show-toplevel") if tree.is_dir() else None
+    return bool(top) and Path(top.stdout.decode(errors="replace").strip()) == tree
+
+
+def tree_patch(tree, record, path):
+    """Write everything the worktree changed since its base commit to path, commits and new files too."""
+    if not is_worktree(tree):
+        raise SystemExit(f"{tree} isn't a git worktree any more.")
+    base = record["base"]
+    head = git(record["project"], "rev-parse", "--verify", "-q", "HEAD").stdout.decode().strip()
+    shared = git(tree, "merge-base", "HEAD", head or base).stdout.decode().strip()
+    # The project may have taken commits from the worktree, or the worktree was rebased on it: start from there. Never
+    # from an older commit (the project switched branch or amended): that would bring other people's commits along.
+    if shared and git(tree, "merge-base", "--is-ancestor", base, shared).returncode == 0:
+        base = shared
+    done = git(tree, "-c", "core.safecrlf=false", "add", "-A")
+    if not done.returncode:
+        with open(path, "wb") as out:
+            done = git(tree, "diff-index", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                       "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-p", base, stdout=out)
+    if done.returncode:
+        raise SystemExit(f"git couldn't read the changes in {tree}: {said(done)}")
+    if re.search(rb"(?m)^(new file mode|index \S+) 160000$", path.read_bytes()):
+        raise SystemExit(f"{tree} has a git repo inside it, and git doesn't include the files of that repo.")
+
+
+def is_file(path):
+    return path.is_symlink() or path.is_file()
+
+
+def put_back(project, names, kept):
+    """Undo a half-done git apply: every file it names is again what it was (its copy in kept, or missing)."""
+    failed = []
+    for name in sorted(names, key=lambda n: is_file(kept / n)):  # new files go first: one may stand where a folder was
+        there, before = project / name, kept / name
+        try:
+            if not is_file(before):
+                if is_file(there):
+                    there.unlink()
+                continue
+            if (is_file(there) and there.is_symlink() == before.is_symlink()
+                    and there.lstat().st_mode == before.lstat().st_mode
+                    and (os.readlink(there) == os.readlink(before) if before.is_symlink()
+                         else there.read_bytes() == before.read_bytes())):
+                continue
+            if there.is_dir() and not there.is_symlink():  # the folder that replaced it, now empty
+                for folder, _, _ in os.walk(there, topdown=False):
+                    os.rmdir(folder)
+            there.parent.mkdir(parents=True, exist_ok=True)
+            if is_file(there):
+                there.unlink()
+            shutil.copy2(before, there, follow_symlinks=False)
+        except OSError as e:
+            failed.append(f"{name}: {e.strerror}")
+    return failed
+
+
+def apply(task_id):
+    """Put a worktree task's changes in the project folder, uncommitted, and remove the worktree. All or nothing."""
+    with finished_tree(task_id) as (box, tree, record):
+        project, patch, kept = Path(record["project"]), box / "worktree.patch", box / "before-apply"
+        if record.get("removing"):
+            raise SystemExit(f"{tree} is half removed, so its changes can't be applied. They were applied or dropped "
+                             f"before. Finish with: {cli(f'drop {task_id}')}")
+        if kept.exists():
+            raise SystemExit(f"An earlier apply of task {task_id} stopped halfway. {kept} holds your files in {project} as "
+                             "they were before it. Put back what you need and delete that folder. Then apply again.")
+        try:
+            tree_patch(tree, record, patch)
+        except SystemExit as e:
+            raise SystemExit(f"{e}\nNothing was applied. Copy what you need from {tree}, then run: {cli(f'drop {task_id}')}")
+        if patch.stat().st_size:
+            listed = git(project, "apply", "--numstat", "-z", patch).stdout.split(b"\0")
+            names = [os.fsdecode(line.split(b"\t", 2)[2]) for line in listed if line]
+            kept.mkdir()
+            for name in names:  # git apply can stop halfway, with the user's own edits in these files already gone
+                if is_file(project / name):
+                    (kept / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(project / name, kept / name, follow_symlinks=False)
+            done = git(project, "apply", "--whitespace=nowarn", patch)
+            if done.returncode:
+                failed = put_back(project, names, kept)
+                if failed:
+                    raise SystemExit(f"Applying task {task_id} failed halfway: {said(done)}\nCouldn't put these files back "
+                                     f"({'; '.join(failed)}). Your files as they were before are in {kept}.")
+                shutil.rmtree(kept)
+                raise SystemExit(f"Task {task_id} doesn't fit on {project} as it is now. Nothing was changed:\n{said(done)}\n"
+                                 f"Its changes are in {patch}. Merge them by hand or give the task again in the project "
+                                 f"folder, then run: {cli(f'drop {task_id}')}")
+            print(f"Applied task {task_id} to {project} (not committed):\n" + "\n".join(names))
+        else:
+            print(f"Task {task_id} changed no files.")
+        remove_worktree(tree, project)
+        shutil.rmtree(kept, ignore_errors=True)
+        patch.unlink()
+        print(f"Removed its worktree {tree}.")
+
+
+def drop(task_id):
+    """Remove a task's worktree without using its changes. A patch of up to 5 MB stays with the task's records."""
+    with finished_tree(task_id) as (box, tree, record):
+        patch, lost = box / "worktree.patch", ""
+        if record.get("removing"):
+            remove_worktree(tree, record["project"])
+            print(f"Finished removing the worktree {tree} of task {task_id}.")
+            return
+        try:
+            tree_patch(tree, record, patch)
+            size = patch.stat().st_size
+            if size > WRITE_LIMIT:
+                lost = f"they are {size // 1024 // 1024} MB"
+        except SystemExit as e:  # a broken worktree must still be removable
+            size, lost = 1, str(e)
+        remove_worktree(tree, record["project"])
+        if lost or not size:
+            patch.unlink(missing_ok=True)
+        print(f"Removed the worktree {tree} of task {task_id}. "
+              + (f"Its changes weren't saved: {lost}" if lost else f"Its changes are saved in {patch}." if size
+                 else "It had no changes."))
+
+
+def delegate(task, cwd, cfg=None, worktree=False):
     """Start a task on the Dot in its own Codex session, in the background. Prints its ID at once."""
     cfg = cfg or load_config()
     task, folder = (task or "").strip(), Path(cwd).expanduser().resolve()
@@ -2306,11 +2888,34 @@ def delegate(task, cwd, cfg=None):
     box = HOME / "delegated" / task_id
     try:
         box.mkdir(parents=True)
+        if worktree:
+            changed = git(folder, "status", "--porcelain").stdout.splitlines()
+            try:
+                folder = add_worktree(folder, task_id)
+            except BaseException:
+                box.rmdir()
+                raise
+            record = worktree_of(folder)[1]
+            # The path and the Dot's memory of it are reused, so say what this folder is now.
+            task = (f"(This folder is a new git worktree of {record['project']} at commit {record['base'][:12]}. Work from "
+                    f"earlier tasks is in it only if that commit has it. Don't make other worktrees or branches.)\n\n{task}")
+            if changed:
+                print(f"Note: the worktree has the last commit only. {len(changed)} uncommitted change(s) in the project "
+                      "are not in it.")
         (box / "task.md").write_text(task)
-    except PermissionError:
-        raise SystemExit(f"Can't write to {HOME / 'delegated'}. {OUTSIDE}")
+    except OSError as e:
+        if not cannot_write(e):
+            raise
+        raise SystemExit(f"Can't write to {HOME / 'delegated'} or {worktrees()}. {OUTSIDE}")
     meta = {"id": task_id, "cwd": str(folder), "started": now()}
-    atomic_write(box / "meta.json", json.dumps(meta).encode())
+    tree = worktree_of(folder)[0]
+    with pool_lock(tree.parent) if tree else contextlib.nullcontext():
+        record = worktree_of(folder)[1]
+        if tree and (not record or record.get("removing") or not folder.is_dir()):
+            raise SystemExit(f"The worktree {tree} was just removed. Start the task with --worktree again.")
+        if tree:
+            meta["worktree"] = record["id"]  # tells this use of the path from a later one
+        atomic_write(box / "meta.json", json.dumps(meta).encode())
     # Codex's default sandbox for exec is read-only: the Dot could change nothing. Use workspace-write (the project
     # folder, no network) unless the user's config.toml chose a sandbox. Quote the provider: "123" must stay a string.
     run = [codex, "exec", "--json", "--skip-git-repo-check", "-m", MODEL_SLUG, "-c", f'model_provider="{PROVIDER}"',
@@ -2381,10 +2986,47 @@ def _outcome(box):
         if code == "0" and answer:
             return "done"
         return f"failed (exit {code})" if code != "0" else "failed (no answer)"
-    pid = json.loads((box / "meta.json").read_text()).get("pid")
+    meta = json.loads((box / "meta.json").read_text())
+    pid = meta.get("pid")
+    if not pid and now() - meta["started"] > 60:
+        return "stopped"  # delegate was interrupted before it started Codex
     if pid and not _alive(pid):
         return _outcome(box) if (box / "exit").exists() else "stopped"  # it may have ended between the two checks
     return None
+
+
+def _report_tree(task_id, outcome, tree, record):
+    """What a task left in its worktree and what to do with it. A worktree with nothing in it is removed here."""
+    def look():
+        # Every option here is explicit: the user's git config could hide files.
+        status = git(tree, "status", "--porcelain", "--untracked-files=all", "--ignored=matching",
+                     "--ignore-submodules=none")
+        heads = git(tree, "log", "-g", "--format=%H", "HEAD")  # also commits it made and then moved away from
+        head = git(tree, "rev-parse", "HEAD")  # the user may have turned that log off
+        files, moves = (r.stdout.decode(errors="replace").rstrip() for r in (status, heads))
+        moved = [h for h in dict.fromkeys([head.stdout.decode().strip(), *moves.splitlines()]) if h != record["base"]]
+        return files, moved, is_worktree(tree) and not (status.returncode or files or moved)
+
+    if record.get("removing"):
+        return [f"Its worktree {tree} is half removed. Finish with: {cli(f'drop {task_id}')}"]
+    if outcome == "done" and look()[2]:
+        try:
+            with pool_lock(tree.parent):
+                if (tree, record) in tree_records() and look()[2] and all(_outcome(b) for b in tree_tasks(record)):
+                    remove_worktree(tree, record["project"])
+                    return ["It left no files, so its worktree was removed. For a follow-up, use --worktree again."]
+        except (OSError, SystemExit):  # in a sandbox
+            return [f"It left no files, but its worktree {tree} couldn't be removed. {OUTSIDE} Use: {cli(f'drop {task_id}')}"]
+    files, moved, _ = look()
+    shown = sorted(files.splitlines(), key=lambda line: not line.startswith("!!"))  # first what apply would lose
+    if len(shown) > 100:
+        files = "\n".join(shown[:100]) + f"\n… and {len(shown) - 100} more"
+    lines = [f"Changed files in {tree} (git status; apply doesn't copy the ignored ones, marked !!):", files or "(none)"]
+    if moved:
+        lines.append(f"It also made commits there ({', '.join(h[:12] for h in moved)}). apply copies the changes of the "
+                     "commit it is on now, not the commits.")
+    return lines + [f"Review it there. Then run {cli(f'apply {task_id}')} to put the changes in {record['project']}, "
+                    f"or {cli(f'drop {task_id}')} to throw them away. Both remove the worktree."]
 
 
 def _report(box, outcome):
@@ -2396,9 +3038,13 @@ def _report(box, outcome):
     if answer:
         more = f"\n… (the full answer is in {box / 'result.md'})" if len(answer) > ANSWER_SHOWN else ""
         lines += [f"{NAME}'s answer:", answer[:ANSWER_SHOWN] + more]
-    changed = subprocess.run(["git", "-C", folder, "status", "--short"], capture_output=True, text=True, timeout=30)
-    if changed.returncode == 0:
-        lines += [f"Changed files in {folder} (git status --short):", changed.stdout.rstrip() or "(none)"]
+    tree, record = worktree_of(folder)
+    if tree and record["id"] == meta.get("worktree"):
+        lines += _report_tree(meta["id"], outcome, tree, record)
+    elif "worktree" not in meta:  # else its worktree was removed, and a newer task may use the path
+        changed = subprocess.run(["git", "-C", folder, "status", "--short"], capture_output=True, text=True, timeout=30)
+        if changed.returncode == 0:
+            lines += [f"Changed files in {folder} (git status --short):", changed.stdout.rstrip() or "(none)"]
     if outcome != "done":
         errors = []
         if (box / "events.jsonl").exists():  # codex exec --json reports turn errors as events
@@ -2451,8 +3097,15 @@ def cancel(ids, cfg=None):
             continue
         told = bridge_cancel(cfg, _thread(box))  # ends the bridge's turn now, so the project is free at once
         try:
-            if os.name != "nt":
-                os.killpg(json.loads((box / "meta.json").read_text())["pid"], signal.SIGTERM)
+            if os.name == "nt":
+                atomic_write(box / "exit", b"cancelled")
+            else:
+                pid = json.loads((box / "meta.json").read_text())["pid"]
+                os.killpg(pid, signal.SIGTERM)
+                for _ in range(50):  # a process that lives on could write into the folder of the next task
+                    time.sleep(0.1)
+                    os.killpg(pid, 0)
+                os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except (OSError, KeyError):
@@ -2464,14 +3117,16 @@ def cancel(ids, cfg=None):
             atomic_write(box / "exit", b"cancelled")
         except OSError:
             pass
-        print(f"Cancelled task {task_id}.")
+        print(f"Cancelled task {task_id}." + (f" Its worktree is still there. Run {cli(f'apply {task_id}')} to keep what is "
+              f"in it, or {cli(f'drop {task_id}')} to throw it away."
+              if "worktree" in json.loads((box / "meta.json").read_text()) else ""))
     return code
 
 
 BRIDGE_DOWN_S = 60  # a bridge gone this long while tasks run: they can't finish, so wait reports them failed
 
 
-def wait(ids=None, timeout=WAIT_S, cfg=None):
+def wait(ids=None, timeout=WAIT_S, cfg=None, wait_all=False):
     """Block until a delegated task finishes, then report it (each result once). Costs the caller nothing meanwhile."""
     root = HOME / "delegated"
     boxes = sorted((b for b in root.iterdir() if (b / "meta.json").exists()), key=lambda b: b.stat().st_mtime) \
@@ -2487,6 +3142,7 @@ def wait(ids=None, timeout=WAIT_S, cfg=None):
         print(f"No tasks to wait for. Start one with: {cli('delegate --cwd <folder> <task>')}")
         return 0
     cfg = cfg or load_config()
+    failed = False
     end, down_since, checked = now() + timeout, None, 0
     while True:
         if now() - checked >= min(5, BRIDGE_DOWN_S):
@@ -2507,12 +3163,19 @@ def wait(ids=None, timeout=WAIT_S, cfg=None):
         ended = [(b, o) for b, o in ((b, _outcome(b)) for b in pending) if o]
         if ended:
             for box, outcome in ended:
-                print(_report(box, outcome) + "\n")
+                failed |= outcome != "done"
+                print(_report(box, outcome) + "\n", flush=True)
                 try:
                     (box / "reported").touch()
                 except OSError:
                     pass
-            running = [b.name for b in pending if b not in {e[0] for e in ended}]
+            finished = {b for b, _ in ended}
+            pending = [b for b in pending if b not in finished]
+            if wait_all:
+                if not pending:
+                    return int(failed)
+                continue
+            running = [b.name for b in pending]
             if running:
                 print(f"Still running: {', '.join(running)}. Run wait again for them.")
             return 0
@@ -2521,7 +3184,7 @@ def wait(ids=None, timeout=WAIT_S, cfg=None):
                 f"{b.name} ({json.loads((b / 'meta.json').read_text())['cwd']}, "
                 f"{took(now() - json.loads((b / 'meta.json').read_text())['started'])})" for b in pending)
                   + ". Call wait again to keep waiting.")
-            return 0
+            return 124 if wait_all else 0
         time.sleep(1)
 
 
@@ -2631,7 +3294,18 @@ def install_launch_agent(installed):
 
 def windows_task(remove=False):
     """Install a per-user logon task and run it immediately, or stop and remove it."""
-    name = "CodexDotBridge-" + hashlib.sha256(str(HOME).encode()).hexdigest()[:16]
+    marker = HOME / "stop-request"
+    cfg = load_config()
+    if relay_up(cfg):
+        marker.touch()
+        for _ in range(50):
+            time.sleep(0.2)
+            if not relay_up(cfg):
+                break
+        else:
+            raise SystemExit("The existing bridge is still running.")
+    marker.unlink(missing_ok=True)
+    name = "CodexDotBridge-" + hashlib.sha256(os.path.normcase(str(HOME.resolve())).encode()).hexdigest()[:16]
     args = subprocess.list2cmdline([str(HOME / "codex_dot_bridge.py"), "serve"])
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -3055,18 +3729,24 @@ def uninstall():
     write_codex_config(cfg, remove=True)
     write_skill(remove=True)
     print(f"Stopped the bridge and removed the Codex provider and skill. Your data stays in {HOME}: delete it to remove everything.\n"
+          + (f"These worktrees still hold work:\n{open_worktrees()}\n" if open_worktrees() else "") +
           "In ChatGPT, also delete the plugin; in the OpenAI platform, the tunnel and the API key.")
 
 
 USAGE = """Codex Dot Bridge: use your ChatGPT Dot as a model in Codex.
 
   setup                     install, or repair and update; walks you through every step
+  setup --add --name NAME   set up one more Dot (for example from another ChatGPT account) next to the first one
   doctor                    check every piece and say how to fix what's broken
   status                    the same facts as JSON
   connect TUNNEL_ID [KEY_FILE]  change the tunnel (KEY_FILE holds the API key; typed hidden if left out)
-  delegate [--cwd DIR] TASK  start TASK on your Dot in the background (TASK can also come on stdin)
-  wait [--timeout S] [ID…]  block until a delegated task finishes, then print its answer and changed files
+  delegate [--cwd DIR] [--worktree] TASK  start TASK on your Dot in the background (TASK can also come on stdin);
+                            --worktree gives it its own copy of the git repo, for tasks that run at the same time
+  wait [--timeout S] [ID…]  report the first finished tasks. Add --all with explicit IDs to wait for all of them
   cancel ID…                stop delegated tasks that still run
+  apply ID                  put a --worktree task's changes in the project (uncommitted) and remove its worktree
+  drop ID…                  remove a --worktree task's worktree without using its changes
+  worktrees                 list the worktrees that still wait for apply or drop
   dot-instructions          print the instructions the Dot gets
   uninstall                 stop the bridge and remove the Codex provider
   serve                     run the bridge in the foreground"""
@@ -3081,6 +3761,14 @@ def main(argv):
         windows_worker(rest)
     elif cmd == "serve":
         serve()
+    elif cmd == "setup" and "--add" in rest:
+        rest.remove("--add")
+        name = dict(zip(rest[::2], rest[1::2])).get("--name")
+        if not name:
+            raise SystemExit("Give the other Dot's name: setup --add --name NAME")
+        home = add_home(name)  # its names come from its home, so start again with that one
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), "setup", *rest],
+                  {**os.environ, "CODEX_DOT_BRIDGE_HOME": str(home)})
     elif cmd == "setup":
         opts = dict(zip(rest[::2], rest[1::2]))
         sys.exit(setup(opts.get("--name"), opts.get("--tunnel-id"), opts.get("--key-file")))
@@ -3093,18 +3781,35 @@ def main(argv):
         status()
     elif cmd == "uninstall":
         uninstall()
-    elif cmd in ("delegate", "wait", "cancel") and ("-h" in rest or "--help" in rest):
+    elif cmd in ("delegate", "wait", "cancel", "apply", "drop", "worktrees") and ("-h" in rest or "--help" in rest):
         print(USAGE)  # else `delegate --help` would send "--help" to the Dot as a task
     elif cmd == "delegate":
         cfg = load_config()
         cwd = rest[rest.index("--cwd") + 1] if "--cwd" in rest[:-1] else os.getcwd()
-        words = [w for i, w in enumerate(rest) if w != "--cwd" and (i == 0 or rest[i - 1] != "--cwd")]
+        words = [w for i, w in enumerate(rest) if w not in ("--cwd", "--worktree") and (i == 0 or rest[i - 1] != "--cwd")]
         if words and words[0].startswith("-"):
-            raise SystemExit(f"Unknown option {words[0]}. Usage: {cli('delegate [--cwd DIR] TASK')}, "
+            raise SystemExit(f"Unknown option {words[0]}. Usage: {cli('delegate [--cwd DIR] [--worktree] TASK')}, "
                              "or pass the task on stdin.")
-        delegate(" ".join(words) if words else sys.stdin.read(), cwd, cfg)
+        delegate(" ".join(words) if words else sys.stdin.read(), cwd, cfg, worktree="--worktree" in rest)
     elif cmd == "cancel" and rest:
         sys.exit(cancel(rest, load_config()))
+    elif cmd in ("apply", "drop") and rest and (cmd == "drop" or len(rest) == 1):
+        load_config()
+        failed = []
+        for task_id in rest:  # one bad ID doesn't keep the other worktrees
+            try:
+                (apply if cmd == "apply" else drop)(task_id)
+            except SystemExit as e:
+                failed.append(str(e))
+            except OSError as e:
+                if not cannot_write(e):
+                    raise
+                failed.append(f"Can't write to {e.filename}. {OUTSIDE}")
+        if failed:
+            raise SystemExit("\n".join(failed))
+    elif cmd == "worktrees" and not rest:
+        load_config()
+        print(open_worktrees() or "No open worktrees.")
     elif cmd == "wait":
         load_config()
         timeout = WAIT_S
@@ -3115,7 +3820,12 @@ def main(argv):
             except (IndexError, ValueError):
                 raise SystemExit("--timeout takes a number of seconds.")
             rest = rest[:at] + rest[at + 2:]
-        sys.exit(wait(rest, timeout))
+        wait_all = "--all" in rest
+        if wait_all:
+            rest.remove("--all")
+            if not rest:
+                raise SystemExit("Give wait --all the task IDs from this chat.")
+        sys.exit(wait(rest, timeout, wait_all=wait_all))
     elif cmd == "dot-instructions":
         load_config()
         print(dot_instructions())
