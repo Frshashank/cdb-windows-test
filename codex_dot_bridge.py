@@ -2059,7 +2059,7 @@ class Server(ThreadingHTTPServer):
 # ---------- tunnel supervisor ----------
 
 def tunnel_args(cfg, port):
-    return [str(HOME / "bin/tunnel-client"), "run",
+    return [str(HOME / ("bin/tunnel-client.exe" if os.name == "nt" else "bin/tunnel-client")), "run",
             "--control-plane.api-key", f"file:{HOME / 'secrets/tunnel-key'}",
             "--control-plane.tunnel-id", cfg["tunnel_id"],
             "--mcp.server-url", f"url=http://127.0.0.1:{port}/mcp",
@@ -2505,7 +2505,7 @@ def fetch(url, limit=200 * 1024 * 1024):
 
 def install_tunnel_client(download=fetch):
     """The official OpenAI tunnel-client, checked against its pinned SHA-256 before use."""
-    target = HOME / "bin/tunnel-client"
+    target = HOME / ("bin/tunnel-client.exe" if os.name == "nt" else "bin/tunnel-client")
     if target.exists():
         try:
             out = subprocess.run([str(target), "--version"], capture_output=True, text=True, timeout=20).stdout
@@ -2513,18 +2513,23 @@ def install_tunnel_client(download=fetch):
                 return False
         except (OSError, subprocess.TimeoutExpired):
             pass
-    arch = os.uname().machine
-    sums = LINUX_SUMS if sys.platform == "linux" else TUNNEL_SUMS
+    if os.name == "nt":
+        import platform
+        arch = {"AMD64": "x86_64"}.get(platform.machine(), platform.machine())
+        sums = {"x86_64": "8e3ec48552c29c9c5fe030c6217afbbf0c92550821ff56b06e1aa89157e983ad"}
+    else:
+        arch = os.uname().machine
+        sums = LINUX_SUMS if sys.platform == "linux" else TUNNEL_SUMS
     if arch not in sums:
         raise SystemExit(f"No tunnel-client build for {sys.platform} ({arch}).")
     import io
     import zipfile
     print(f"  Downloading OpenAI tunnel-client {TUNNEL_CLIENT} ({arch})…")
-    data = download(TUNNEL_ZIP.format(v=TUNNEL_CLIENT, system=sys.platform, arch="amd64" if arch == "x86_64" else "arm64"))
+    data = download(TUNNEL_ZIP.format(v=TUNNEL_CLIENT, system="windows" if os.name == "nt" else sys.platform, arch="amd64" if arch == "x86_64" else "arm64"))
     if hashlib.sha256(data).hexdigest() != sums[arch]:
         raise SystemExit("The tunnel-client download failed its checksum. Nothing was installed. Try again later.")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        member = next((n for n in archive.namelist() if Path(n).name in ("tunnel-client-runtime", "tunnel-client")), None)
+        member = next((n for n in archive.namelist() if Path(n).name.removesuffix(".exe") in ("tunnel-client-runtime", "tunnel-client")), None)
         if not member:
             raise SystemExit("The tunnel-client download has no tunnel-client program in it.")
         binary = archive.read(member)
@@ -2594,6 +2599,8 @@ def install(cfg=None):
     if not installed.exists() or installed.resolve() != me:
         atomic_write(installed, me.read_bytes(), 0o700)
     write_codex_config(cfg)
+    if os.name == "nt":
+        return  # Foreground only. CI owns the process.
     if sys.platform == "linux":
         install_systemd(installed)
     else:
@@ -2722,7 +2729,7 @@ def checks(cfg):
     installed = (HOME / "codex_dot_bridge.py").exists() and (UNIT if sys.platform == "linux" else PLIST).exists()
     up = relay_up(cfg)
     provider = BLOCK_START in codex_text and f"[model_providers.{PROVIDER}]" in codex_text and cfg["codex_token"] in codex_text
-    tc = HOME / "bin/tunnel-client"
+    tc = HOME / ("bin/tunnel-client.exe" if os.name == "nt" else "bin/tunnel-client")
     keyed = bool(cfg.get("tunnel_id")) and (HOME / "secrets/tunnel-key").exists()
     ready = tunnel_ready()
     seen = state["chatgpt_seen"] or bool(state["subs"])  # a subscription can only come from ChatGPT
@@ -2829,7 +2836,7 @@ def wait_until(check, what, timeout=None):
 
 def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
     """Everything in order. Safe to run again: finished steps are skipped."""
-    if sys.platform not in ("darwin", "linux"):
+    if sys.platform not in ("darwin", "linux", "win32"):
         raise SystemExit("Codex Dot Bridge runs on macOS and Linux.")
     if sys.version_info < (3, 9):
         raise SystemExit("Codex Dot Bridge needs Python 3.9 or newer.")
@@ -2873,6 +2880,9 @@ def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
     if install_tunnel_client():
         print(f"  ✓ Installed tunnel-client {TUNNEL_CLIENT} (checksum verified)")
     install(cfg)
+    if os.name == "nt":
+        print("Local test install only. Run the installed script with serve.")
+        return 0
     print(f"  ✓ Running, and Codex has the provider '{PROVIDER}'")
     if write_skill():
         print(f"  ✓ Codex skill ${PROVIDER}-subagent: any model in Codex can hand a task to {NAME}")
@@ -2968,7 +2978,10 @@ def uninstall():
         raise SystemExit(f"Before uninstalling, switch to your usual provider and model in Codex. "
                          f"Check your profiles too. {CODEX_CONFIG} still selects {selected}. "
                          "The bridge is still installed.")
-    if sys.platform == "linux":
+    if os.name == "nt":
+        if relay_up(cfg):
+            raise SystemExit("Stop the foreground bridge first.")
+    elif sys.platform == "linux":
         if UNIT.exists():
             systemctl("disable", "--now", UNIT.name)
             UNIT.unlink()
@@ -2997,8 +3010,8 @@ USAGE = """Codex Dot Bridge: use your ChatGPT Dot as a model in Codex.
 
 
 def main(argv):
-    if sys.platform == "win32" and argv[1:2] in (["setup"], ["connect"], ["uninstall"]):
-        raise SystemExit("Windows installation is not enabled in this test build.")
+    if sys.platform == "win32" and argv[1:2] == ["connect"]:
+        raise SystemExit("Live tunnels are not enabled in this test build.")
     os.umask(0o077)
     cmd, rest = (argv[1] if len(argv) > 1 else "help"), argv[2:]
     if cmd == "serve":

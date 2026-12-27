@@ -193,7 +193,8 @@ class RelayCase(unittest.TestCase):
             shutil.copy(REAL_CACHE, self.codex_home / "models_cache.json")
         (self.codex_home / "config.toml").write_text(
             f'model_provider = "pookie"\nmodel = "{bridge.MODEL_SLUG}"\nsandbox_mode = "workspace-write"\n\n'
-            + bridge.provider_block(self.cfg))
+            + bridge.provider_block(self.cfg)
+            + ('[windows]\nsandbox = "unelevated"\n' if os.name == "nt" else ""))
         self.repo = self.dir / "proj"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
@@ -1109,6 +1110,21 @@ class Lanes(RelayCase):
         self.dot.call("get_task", job_id=job)
         self.dot.call("finish_task", job_id=job, answer="done", **({"summary": summary} if summary else {}))
         thread.join(30)
+
+    def test_six_projects(self):
+        self.dot.subscribe(self.fake)
+        turns = []
+        for n in range(6):
+            name = f"project {n}"
+            job, thread, result = self.turn(self.project(name), f"s{n}")
+            event = self.fake.wait(n + 1)["data"]
+            self.assertEqual((event["job_id"], event["project"]), (job, name))
+            turns.append((job, thread, result))
+        self.assertEqual({e["data"]["lane"] for e in self.fake.events}, set(range(1, 7)))
+        for job, thread, result in reversed(turns):
+            self.finish(job, thread)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result["r"][0], 200)
 
     def test_lanes_route_each_project_to_its_own_chat(self):
         self.cfg["lanes"] = 2
