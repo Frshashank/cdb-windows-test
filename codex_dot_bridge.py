@@ -1074,6 +1074,10 @@ class Relay:
         if type(tty) is not bool:
             raise ToolError("tty must be true or false.")
         if self.can(job, "exec_command"):  # Codex runs it: a real command cell, under the user's permission mode
+            if os.name == "nt":
+                cwd = cwd.resolve()
+                directory = str(cwd).replace("'", "''")
+                command = f"Set-Location -LiteralPath '{directory}' -ErrorAction Stop\n{command}"
             payload = {"cmd": command, "workdir": str(cwd), "yield_time_ms": min(timeout, 30) * 1000,
                        "max_output_tokens": CMD_TOKENS}
             if reason:
@@ -2309,9 +2313,8 @@ def delegate(task, cwd, cfg=None):
            *([] if user_sandbox() else ["-s", "workspace-write"]), "-C", str(folder), "-o", str(box / "result.md"), "-"]
     if os.name == "nt":
         with (box / "task.md").open("rb") as task_file, (box / "events.jsonl").open("wb") as events, (box / "log.txt").open("wb") as errors:
-            worker = ("import subprocess,sys,os; code=subprocess.call(sys.argv[1:]); "
-                      "open('exit.tmp','w').write(str(code)); os.replace('exit.tmp','exit')")
-            proc = subprocess.Popen([sys.executable, "-c", worker, *run], cwd=box, stdin=task_file,
+            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", *run],
+                                    cwd=box, stdin=task_file,
                                     stdout=events, stderr=errors, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         q = shlex.quote
@@ -2324,7 +2327,34 @@ def delegate(task, cwd, cfg=None):
     print(f"Started task {task_id} on {NAME} in {folder}.\nWait for it with: {cli('wait')}")
 
 
+def windows_worker(run):
+    # The worker owns the child handle. Never terminate a process by a saved Windows PID.
+    with subprocess.Popen(run) as child:
+        while child.poll() is None:
+            if Path("exit").exists():
+                child.terminate()
+                return
+            time.sleep(0.2)
+        Path("exit.tmp").write_text(str(child.returncode))
+        try:
+            Path("exit.tmp").rename("exit")  # Windows refuses to overwrite cancellation
+        except FileExistsError:
+            Path("exit.tmp").unlink()
+
+
 def _alive(pid):
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87
+        try:
+            return kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+
     try:
         out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:  # the Codex sandbox blocks ps: can't tell, so count it as running
@@ -2416,7 +2446,8 @@ def cancel(ids, cfg=None):
             continue
         told = bridge_cancel(cfg, _thread(box))  # ends the bridge's turn now, so the project is free at once
         try:
-            os.killpg(json.loads((box / "meta.json").read_text())["pid"], signal.SIGTERM)
+            if os.name != "nt":
+                os.killpg(json.loads((box / "meta.json").read_text())["pid"], signal.SIGTERM)
         except ProcessLookupError:
             pass
         except (OSError, KeyError):
@@ -2460,7 +2491,8 @@ def wait(ids=None, timeout=WAIT_S, cfg=None):
                 for box in pending:
                     if not _outcome(box):
                         try:
-                            os.killpg(json.loads((box / "meta.json").read_text())["pid"], signal.SIGTERM)
+                            if os.name != "nt":
+                                os.killpg(json.loads((box / "meta.json").read_text())["pid"], signal.SIGTERM)
                         except (OSError, KeyError):
                             pass
                         try:
@@ -3014,7 +3046,9 @@ def main(argv):
         raise SystemExit("Live tunnels are not enabled in this test build.")
     os.umask(0o077)
     cmd, rest = (argv[1] if len(argv) > 1 else "help"), argv[2:]
-    if cmd == "serve":
+    if os.name == "nt" and cmd == "_worker":
+        windows_worker(rest)
+    elif cmd == "serve":
         serve()
     elif cmd == "setup":
         opts = dict(zip(rest[::2], rest[1::2]))

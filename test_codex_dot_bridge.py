@@ -30,7 +30,7 @@ import time
 import unittest
 from unittest import mock
 
-ROOT = Path(tempfile.mkdtemp(prefix="bridge-test-"))
+ROOT = Path(tempfile.mkdtemp(prefix="bridge-test-", dir=os.environ.get("GITHUB_WORKSPACE"))).resolve()
 os.environ["CODEX_DOT_BRIDGE_HOME"] = str(ROOT / "unused")
 os.environ["CODEX_HOME"] = str(ROOT / "unused-codex")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -389,6 +389,26 @@ class EndToEnd(RelayCase):
         self.assertIn("stopped this task", content[0]["text"])
         self.assertFalse((self.repo / "should_not_exist").exists())
 
+
+    @unittest.skipUnless(os.name == "nt", "Windows process handling")
+    def test_windows_cancel(self):
+        self.dot.subscribe(self.fake)
+        bridge.atomic_write(bridge.HOME / "config.json", bridge.encode(self.cfg))
+        env = dict(os.environ, CODEX_HOME=str(self.codex_home), CODEX_DOT_BRIDGE_HOME=str(bridge.HOME))
+        def cli(*args):
+            return subprocess.check_output([sys.executable, bridge.__file__, *args], env=env, text=True, timeout=20)
+        started = cli("delegate", "--cwd", str(self.repo), "Wait for cancellation")
+        task = re.search(r"Started task (\w+)", started).group(1)
+        job = self.fake.wait(1)["data"]["job_id"]
+        self.dot.call("get_task", job_id=job)
+        box = bridge.HOME / "delegated" / task
+        pid = json.loads((box / "meta.json").read_text())["pid"]
+        self.assertTrue(bridge._alive(pid))
+        self.assertIn("Cancelled task", cli("cancel", task))
+        self.assertTrue(self.wait_for(lambda: not bridge._alive(pid)))
+        self.assertEqual(bridge._outcome(box), "cancelled")
+        self.assertEqual(self.job(job)["state"], "cancelled")
+        self.assertIn("already ended", cli("cancel", task))
 
     def test_delegate_runs_a_real_codex_task_that_changes_files(self):
         # Seen in review: delegate gave codex exec no sandbox flag. On a default config.toml Codex then ran read-only,
@@ -992,6 +1012,20 @@ class Native(RelayCase):
         self.assertIn("commandExecution", kinds)
         self.assertIn("fileChange", kinds)
         self.assertNotIn("fallback", self.logged())
+
+    def test_windows_paths_and_line_endings(self):
+        app, tid, _, job = self.start()
+        name = "notes with spaces/café.txt"
+        for eol in ("\n", "\r\n"):
+            text = f"one{eol}two{eol}"
+            wrote, err, details = self.dot.call("write_file", job_id=job, path=name, content=text)
+            self.assertFalse(err, details)
+            self.assertEqual((self.repo / name).read_bytes(), text.encode())
+            changed, err, details = self.dot.call("edit_file", job_id=job, path=name, old_string="two", new_string="three")
+            self.assertFalse(err, details)
+            self.assertEqual((self.repo / name).read_bytes(), text.replace("two", "three").encode())
+        self.dot.call("finish_task", job_id=job, answer="ok")
+        self.assertEqual(agent_text(app.wait_turn(tid)), "ok")
 
     def test_native_tools_without_a_models_cache(self):
         # Seen on a fresh Codex home with no OpenAI sign-in: no models_cache.json, so the bridge's own model entry is
