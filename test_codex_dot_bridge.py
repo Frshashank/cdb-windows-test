@@ -30,7 +30,17 @@ import time
 import unittest
 from unittest import mock
 
-ROOT = Path(tempfile.mkdtemp(prefix="bridge-test-", dir=os.environ.get("GITHUB_WORKSPACE"))).resolve()
+# A checkout inherits its parent ACL. Python 3.13 mkdtemp sets an owner-only ACL
+# on Windows that prevents Codex's restricted token from entering the project.
+def project_parent(parent):
+    if os.name != "nt" or not os.environ.get("GITHUB_WORKSPACE"):
+        return Path(tempfile.mkdtemp(dir=parent))
+    directory = Path(parent) / ("bridge-test-" + secrets.token_hex(6))
+    directory.mkdir()
+    return directory.resolve()
+
+
+ROOT = project_parent(os.environ.get("GITHUB_WORKSPACE"))
 os.environ["CODEX_DOT_BRIDGE_HOME"] = str(ROOT / "unused")
 os.environ["CODEX_HOME"] = str(ROOT / "unused-codex")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -175,7 +185,7 @@ def agent_text(turn):
 
 class RelayCase(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(dir=ROOT))
+        self.dir = project_parent(ROOT)
         bridge.HOME = self.dir / "pookie"
         self.cfg = bridge.load_config()
         # The example Dot for these tests is named Pookie, with a custom model name, as a real user might set.
@@ -1020,9 +1030,11 @@ class Native(RelayCase):
             text = f"one{eol}two{eol}"
             wrote, err, details = self.dot.call("write_file", job_id=job, path=name, content=text)
             self.assertFalse(err, details)
+            self.assertTrue(wrote.get("ok"), wrote)
             self.assertEqual((self.repo / name).read_bytes(), text.encode())
             changed, err, details = self.dot.call("edit_file", job_id=job, path=name, old_string="two", new_string="three")
             self.assertFalse(err, details)
+            self.assertTrue(changed.get("ok"), changed)
             self.assertEqual((self.repo / name).read_bytes(), text.replace("two", "three").encode())
         self.dot.call("finish_task", job_id=job, answer="ok")
         self.assertEqual(agent_text(app.wait_turn(tid)), "ok")
