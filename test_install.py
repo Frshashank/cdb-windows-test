@@ -28,19 +28,9 @@ class Install(unittest.TestCase):
             self.assertIn("0.0.23", subprocess.check_output([home / "bin/tunnel-client.exe", "--version"], text=True))
             cli("setup", "--name", "Nova")
             self.assertEqual(config.read_text().count("[model_providers.nova]"), 1)
-            for _ in range(2):
-                server = subprocess.Popen([sys.executable, script, "serve"], env=env)
-                try:
-                    for attempt in range(15):
-                        state = json.loads(cli("status"))
-                        if state["bridge_running"] or server.poll() is not None:
-                            break
-                        time.sleep(.2)
-                    self.assertIsNone(server.poll())
-                    self.assertTrue(state["bridge_running"] and state["codex_provider_installed"])
-                    self.assertFalse(state["tunnel_configured"])
-                finally:
-                    server.terminate()
-                    server.wait(timeout=10)
+            state = json.loads(cli("status"))
+            self.assertTrue(state["bridge_running"] and state["codex_provider_installed"])
+            self.assertFalse(state["tunnel_configured"])
             cli("uninstall")
+            self.assertFalse(json.loads(cli("status"))["bridge_running"])
             self.assertEqual(config.read_text().strip(), 'model = "existing"')

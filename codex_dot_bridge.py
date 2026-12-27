@@ -8,6 +8,7 @@ The bridge runs no model. It moves your prompt to your Dot and the Dot's work ba
 Setup: python3 codex_dot_bridge.py setup
 """
 import base64
+import contextlib
 import binascii
 import datetime as dt
 import difflib
@@ -362,6 +363,7 @@ class Relay:
         self.steers_checked = {}  # job id -> how many of them finish_task has shown (a tool result can be skimmed)
         self.parked = {}  # lane -> {"gen", "waiting", "last"}: the lane's run waiting in wait_next for its next task
         HOME.mkdir(mode=0o700, exist_ok=True)
+        self.closed = False
         self.db = sqlite3.connect(HOME / "state.sqlite", check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -403,6 +405,8 @@ class Relay:
 
     # -- job store --
     def job(self, job_id):
+        if self.closed:
+            return None
         row = self.db.execute("SELECT id, session, turn, cwd, state, delivery, created, touched, context, lane, root, fresh, "
                               "gen, route FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:
@@ -2109,9 +2113,9 @@ def tunnel_ready():
         url = urlsplit((HOME / "tunnel-health.url").read_text().strip())
         if url.hostname != "127.0.0.1":
             return False
-        conn = http.client.HTTPConnection("127.0.0.1", url.port, timeout=2)
-        conn.request("GET", "/readyz")
-        return conn.getresponse().status == 200
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", url.port, timeout=2)) as conn:
+            conn.request("GET", "/readyz")
+            return conn.getresponse().status == 200
     except (OSError, ValueError, http.client.HTTPException):
         return False
 
@@ -2323,6 +2327,7 @@ def delegate(task, cwd, cfg=None):
                   f"echo $? > {q(str(box / 'exit.tmp'))} && mv {q(str(box / 'exit.tmp'))} {q(str(box / 'exit'))}")
         proc = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=proc.wait, daemon=True).start()
     atomic_write(box / "meta.json", json.dumps({**meta, "pid": proc.pid}).encode())
     print(f"Started task {task_id} on {NAME} in {folder}.\nWait for it with: {cli('wait')}")
 
@@ -2422,11 +2427,11 @@ def bridge_cancel(cfg, session):
     if not session:
         return False
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=5)
-        conn.request("POST", "/cancel", json.dumps({"session": session}).encode(),
-                     {"Content-Type": "application/json", "Host": f"127.0.0.1:{cfg['port']}",
-                      CODEX_HEADER: cfg["codex_token"]})
-        return conn.getresponse().status == 200
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=5)) as conn:
+            conn.request("POST", "/cancel", json.dumps({"session": session}).encode(),
+                         {"Content-Type": "application/json", "Host": f"127.0.0.1:{cfg['port']}",
+                          CODEX_HEADER: cfg["codex_token"]})
+            return conn.getresponse().status == 200
     except OSError:
         return False
 
@@ -2548,7 +2553,8 @@ def install_tunnel_client(download=fetch):
     if os.name == "nt":
         import platform
         arch = {"AMD64": "x86_64"}.get(platform.machine(), platform.machine())
-        sums = {"x86_64": "8e3ec48552c29c9c5fe030c6217afbbf0c92550821ff56b06e1aa89157e983ad"}
+        sums = {"ARM64": "1450571909ff50bba41d99d0039a580d97ff4d0d54732337226455daaa307469",
+                "x86_64": "8e3ec48552c29c9c5fe030c6217afbbf0c92550821ff56b06e1aa89157e983ad"}
     else:
         arch = os.uname().machine
         sums = LINUX_SUMS if sys.platform == "linux" else TUNNEL_SUMS
@@ -2623,6 +2629,32 @@ def install_launch_agent(installed):
         raise SystemExit(f"Couldn't start the bridge (launchctl: {result.stderr.strip()}).")
 
 
+def windows_task(remove=False):
+    """Install a per-user logon task and run it immediately, or stop and remove it."""
+    name = "CodexDotBridge-" + hashlib.sha256(str(HOME).encode()).hexdigest()[:16]
+    args = subprocess.list2cmdline([str(HOME / "codex_dot_bridge.py"), "serve"])
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$name = $env:BRIDGE_TASK
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $name
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+}
+if ($env:BRIDGE_REMOVE -eq '1') { exit 0 }
+$action = New-ScheduledTaskAction -Execute $env:BRIDGE_PYTHON -Argument $env:BRIDGE_ARGS
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+Start-ScheduledTask -TaskName $name
+"""
+    env = dict(os.environ, BRIDGE_TASK=name, BRIDGE_ARGS=args, BRIDGE_PYTHON=sys.executable,
+               BRIDGE_REMOVE=str(int(remove)))
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=env, timeout=60, check=True)
+
+
 def install(cfg=None):
     """Copy this program into HOME and run it as a user service; add the Codex provider."""
     cfg = cfg or load_config()
@@ -2632,8 +2664,8 @@ def install(cfg=None):
         atomic_write(installed, me.read_bytes(), 0o700)
     write_codex_config(cfg)
     if os.name == "nt":
-        return  # Foreground only. CI owns the process.
-    if sys.platform == "linux":
+        windows_task()
+    elif sys.platform == "linux":
         install_systemd(installed)
     else:
         install_launch_agent(installed)
@@ -2680,9 +2712,9 @@ def connect(tunnel_id, key_file=None):
 
 def relay_up(cfg):
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)
-        conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
-        return conn.getresponse().status == 200
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)) as conn:
+            conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
+            return conn.getresponse().status == 200
     except OSError:
         return False
 
@@ -2758,7 +2790,7 @@ def checks(cfg):
     """(ok, what, how to fix) for every piece, in setup order."""
     state = read_state()
     codex_text = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
-    installed = (HOME / "codex_dot_bridge.py").exists() and (UNIT if sys.platform == "linux" else PLIST).exists()
+    installed = (HOME / "codex_dot_bridge.py").exists() and (os.name == "nt" or (UNIT if sys.platform == "linux" else PLIST).exists())
     up = relay_up(cfg)
     provider = BLOCK_START in codex_text and f"[model_providers.{PROVIDER}]" in codex_text and cfg["codex_token"] in codex_text
     tc = HOME / ("bin/tunnel-client.exe" if os.name == "nt" else "bin/tunnel-client")
@@ -2913,7 +2945,7 @@ def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
         print(f"  ✓ Installed tunnel-client {TUNNEL_CLIENT} (checksum verified)")
     install(cfg)
     if os.name == "nt":
-        print("Local test install only. Run the installed script with serve.")
+        print("Started the Windows logon task. Live tunnel setup is disabled in this test build.")
         return 0
     print(f"  ✓ Running, and Codex has the provider '{PROVIDER}'")
     if write_skill():
@@ -3011,8 +3043,7 @@ def uninstall():
                          f"Check your profiles too. {CODEX_CONFIG} still selects {selected}. "
                          "The bridge is still installed.")
     if os.name == "nt":
-        if relay_up(cfg):
-            raise SystemExit("Stop the foreground bridge first.")
+        windows_task(remove=True)
     elif sys.platform == "linux":
         if UNIT.exists():
             systemctl("disable", "--now", UNIT.name)

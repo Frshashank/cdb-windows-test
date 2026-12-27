@@ -4,7 +4,11 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     env:
       PYTHONUTF8: '1'
@@ -17,6 +21,9 @@ jobs:
           python-version: '3.13'
       - name: Install Codex
         run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
+          python -c "import platform; print(platform.machine())"
+          node -p process.arch
           npm install -g @openai/codex@0.180.0
           if ($LASTEXITCODE) { exit 1 }
           $bin = Get-ChildItem "$(npm root -g)/@openai" -Recurse -Filter codex.exe | Select-Object -First 1
@@ -28,6 +35,7 @@ jobs:
       - name: Windows local installation and restart
         run: python -m unittest -v test_install
       - name: Bridge startup
+        if: success() || failure()
         run: python codex_dot_bridge.py --help
       - name: Real Codex and local MCP tests
         if: success() || failure()

@@ -177,6 +177,8 @@ class AppServer:
     def close(self):
         self.p.terminate()
         self.p.wait(5)
+        self.p.stdin.close()
+        self.p.stdout.close()
 
 
 def agent_text(turn):
@@ -221,6 +223,9 @@ class RelayCase(unittest.TestCase):
             app.close()
         self.server.shutdown()
         self.server.server_close()
+        with self.relay.cond:
+            self.relay.closed = True
+            self.relay.db.close()
 
     def app(self):
         app = AppServer(self.codex_home)
@@ -280,7 +285,9 @@ class RelayCase(unittest.TestCase):
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]}).encode()
         conn.request("POST", "/v1/responses", data, hdrs)
         resp = conn.getresponse()
-        return resp.status, resp.read().decode()
+        data = resp.read().decode()
+        conn.close()
+        return resp.status, data
 
 
 class PickerTests(RelayCase):
@@ -666,6 +673,7 @@ class Security(RelayCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.request("POST", "/mcp", b"x", {"Content-Type": "text/plain", bridge.DOT_HEADER: self.cfg["dot_token"]})
         self.assertEqual(conn.getresponse().status, 415)
+        conn.close()
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.putrequest("POST", "/mcp")
         conn.putheader(bridge.DOT_HEADER, self.cfg["dot_token"])
@@ -673,6 +681,7 @@ class Security(RelayCase):
         conn.putheader("Content-Length", str(bridge.DOT_BODY_LIMIT + 1))
         conn.endheaders()
         self.assertEqual(conn.getresponse().status, 413)
+        conn.close()
         status, out = self.dot.post({"jsonrpc": "2.0", "id": 1, "method": 5})
         self.assertEqual(out["error"]["code"], -32600)
         status, out = self.dot.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -756,7 +765,9 @@ class Protocol(RelayCase):
             conn.request("POST", "/cancel", json.dumps(body).encode(),
                          {"Content-Type": "application/json", bridge.CODEX_HEADER: token})
             resp = conn.getresponse()
-            return resp.status, json.loads(resp.read() or b"{}")
+            data = json.loads(resp.read() or b"{}")
+            conn.close()
+            return resp.status, data
         self.assertEqual(post("wrong", {"session": "th-1"})[0], 401)
         self.assertEqual(self.job(job)["state"], "queued")
         self.assertEqual(post(self.cfg["codex_token"], {"session": "th-1"}), (200, {"cancelled": 1}))
