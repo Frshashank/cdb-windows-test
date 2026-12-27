@@ -606,7 +606,8 @@ class Relay:
             for old in [j for j in self.streamed if j not in self.attached or self.attached[j] <= 0][:-100]:
                 self.streamed.pop(old, None)  # keep the last 100 finished turns for late follow-ups
             for old in [j for j in self.native if j not in self.streamed and self.attached.get(j, 0) <= 0]:
-                self.native.pop(old, None)
+                if (self.job(old) or {}).get("state") not in OPEN:
+                    self.native.pop(old, None)
             job_id, root = secrets.token_hex(12), root or cwd
             lane, fresh = self.pick_lane(root)
             gen = self.gen(lane)
@@ -2231,11 +2232,15 @@ class Handler(BaseHTTPRequestHandler):
                     return sse.finish(f"Codex Dot Bridge: I couldn't find a message to send to {NAME}.")
                 cwd, context = parsed
                 cwd = cwd or str(Path.home())
-                job_id, new = relay.create_job(session, turn, cwd, context, project_root(cwd))
+                root = project_root(cwd)
+                with relay.cond:
+                    job_id, new = relay.create_job(session, turn, cwd, context, root)
+                    relay.native[job_id] = caps
                 if new:
                     log("native_tools", job=job_id, **{k: int(v) for k, v in caps.items()})
-            with relay.cond:
-                relay.native[job_id] = caps
+            else:
+                with relay.cond:
+                    relay.native[job_id] = caps
             self.stream(relay, sse, job_id)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
@@ -2254,6 +2259,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not rows and not relay.pending_calls(job_id):
                         relay.cond.wait(timeout=1)
                         rows = relay.updates(job_id, seq)
+                    # Read state and updates under the same lock. A finish between reads loses the answer.
+                    closed = not rows and (relay.job(job_id) or {}).get("state") not in OPEN
                 for seq, kind, text in rows:
                     if kind == "thinking":
                         sse.think(text)
@@ -2284,7 +2291,6 @@ class Handler(BaseHTTPRequestHandler):
                         batch = "call_pk_" + secrets.token_hex(8)
                         relay.mark_sent(calls, batch)
                         relay.streamed[job_id] = seq
-                    closed = not calls and not rows and (relay.job(job_id) or {}).get("state") not in OPEN
                 if calls:
                     log("native_batch", job=job_id, calls=len(calls))
                     return sse.tool_call({"type": "custom_tool_call", "call_id": batch, "name": "exec",

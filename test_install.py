@@ -1,4 +1,6 @@
+import hashlib
 import json
+import urllib.request
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +33,36 @@ class Install(unittest.TestCase):
             state = json.loads(cli("status"))
             self.assertTrue(state["bridge_running"] and state["codex_provider_installed"])
             self.assertFalse(state["tunnel_configured"])
+            name = "CodexDotBridge-" + hashlib.sha256(os.path.normcase(str(home.resolve())).encode()).hexdigest()[:16]
+            xml = subprocess.check_output(["schtasks.exe", "/Query", "/TN", name, "/XML"])
+            self.assertIn(b"<LogonTrigger>", xml.replace(b"\0", b""))
+            (home / "stop-request").touch()
+            for _ in range(30):
+                if not json.loads(cli("status"))["bridge_running"]:
+                    break
+                time.sleep(.25)
+            else:
+                self.fail("Bridge never stopped")
+            (home / "stop-request").unlink(missing_ok=True)
+            for _ in range(30):
+                task_state = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
+                    f"(Get-ScheduledTask -TaskName '{name}').State.ToString()"], text=True, timeout=30).strip()
+                if task_state == "Ready":
+                    break
+                time.sleep(.2)
+            self.assertEqual(task_state, "Ready")
+            start = time.perf_counter()
+            subprocess.run(["schtasks.exe", "/Run", "/TN", name], check=True, timeout=30)
+            while time.perf_counter() - start < 30:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{state['port']}/healthz", timeout=1) as response:
+                        self.assertEqual(json.load(response), {"ok": True})
+                        break
+                except OSError:
+                    time.sleep(.1)
+            else:
+                self.fail("Task failed to restore the health endpoint")
+            print(f"BENCH scheduled restart to health={time.perf_counter() - start:.3f}s")
             cli("uninstall")
             self.assertFalse(json.loads(cli("status"))["bridge_running"])
             self.assertEqual(config.read_text().strip(), 'model = "existing"')
