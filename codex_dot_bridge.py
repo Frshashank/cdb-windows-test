@@ -1862,14 +1862,13 @@ def is_secret(path):
     home = Path.home().resolve()
     if real != home and inside(real, home):  # another Dot's bridge
         other = home / real.relative_to(home).parts[0]
-        if other.name.startswith(".codex-dot-bridge") and other != HOME.resolve() and (other / "config.json").exists():
+        if os.path.normcase(other.name).startswith(".codex-dot-bridge") and other != HOME.resolve() and (other / "config.json").exists():
             return True
     return real in (CODEX_CONFIG.parent.resolve() / "auth.json", CODEX_CONFIG.resolve())
 
 
 def inside(path, root):
-    path, root = str(path), str(root).rstrip("/")
-    return path == root or path.startswith(root + "/")
+    return Path(path).is_relative_to(root)
 
 
 SKILL_ROOT = re.compile(r"^- `(r\d+)` = `(.+?)`\s*$", re.M)

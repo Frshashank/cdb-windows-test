@@ -2836,6 +2836,13 @@ class SeveralDots(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "name"):
             bridge.main(["x", "setup", "--add"])
 
+    def test_project_boundary(self):
+        self.assertTrue(bridge.inside(self.first, self.first))
+        self.assertTrue(bridge.inside(self.first / "config.json", self.first))
+        self.assertFalse(bridge.inside(self.user / ".codex-dot-bridge-two", self.first))
+        if os.name == "nt":
+            self.assertTrue(bridge.inside(str(self.first).upper() + "/config.json", self.first))
+
     def test_a_dot_cannot_read_another_dots_folder(self):
         second = self.user / ".codex-dot-bridge-pookie-2"
         for folder in (second, self.user / ".codex-dot-bridge-worktrees/app-1/1", self.user / "app"):
