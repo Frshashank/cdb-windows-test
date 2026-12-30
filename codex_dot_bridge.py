@@ -237,6 +237,31 @@ def bridge_homes():
     return found
 
 
+def first_home():
+    """The home of the first Dot. The tasks and worktrees of all Dots are kept there, so any Dot can go on with them."""
+    first = HOME.with_name(".codex-dot-bridge")
+    return first if HOME.name.startswith(first.name + "-") and (first / "config.json").exists() else HOME
+
+
+def dots_here():
+    """(home, config) of every named Dot next to this one, the first one first. A home in another place finds none."""
+    first, found = first_home(), []
+    if first.name == ".codex-dot-bridge":
+        for home in [first, *sorted(first.parent.glob(first.name + "-*"))]:
+            try:
+                cfg = json.loads((home / "config.json").read_text())
+            except (OSError, ValueError):  # a worktrees folder, or not set up
+                continue
+            if cfg.get("name") and cfg.get("port") and not cfg.get("removed"):
+                found.append((home, {"lanes": LANES, **cfg}))
+    return found
+
+
+def team():
+    """(home, config) of every Dot that can get tasks from here."""
+    return dots_here() or [(HOME, load_config())]
+
+
 def free_port():
     """A port for one more bridge: not another Dot's (its bridge may be stopped now) and not in use."""
     taken = {DEFAULT_PORT, *(cfg.get("port") for cfg in bridge_homes().values())}
@@ -295,18 +320,29 @@ def codex_selects(provider, model):
 def apply_names(cfg):
     """Every name the user sees, and the event and header names, follow from the Dot's name."""
     global NAME, PROVIDER, MODEL_SLUG, DISPLAY_NAME, EVENT, CODEX_HEADER, DOT_HEADER
-    NAME = str(cfg.get("name") or "Dot")[:40]
-    PROVIDER = slug(cfg.get("provider") or NAME)
-    MODEL_SLUG = str(cfg.get("model_slug") or f"{PROVIDER}-dot")
+    NAME, PROVIDER, MODEL_SLUG = names(cfg)
     DISPLAY_NAME = str(cfg.get("display_name") or f"{NAME} (ChatGPT Dot)")
     EVENT = f"{PROVIDER}.task.queued"
-    title = "-".join(part.capitalize() for part in PROVIDER.split("-"))
-    CODEX_HEADER, DOT_HEADER = f"X-{title}-Token", f"X-{title}-Dot-Token"
+    CODEX_HEADER, DOT_HEADER = codex_header(PROVIDER), codex_header(PROVIDER).replace("-Token", "-Dot-Token")
 
 
-def cli(command=""):
+def names(cfg):
+    """(name, Codex provider, model) of the Dot with this config."""
+    name = str(cfg.get("name") or "Dot")[:40]
+    provider = slug(cfg.get("provider") or name)
+    return name, provider, str(cfg.get("model_slug") or f"{provider}-dot")
+
+
+def codex_header(provider):
+    return f"X-{'-'.join(part.capitalize() for part in provider.split('-'))}-Token"
+
+
+def cli(command="", home=None):
     """How to run this tool, for messages: the installed copy in HOME."""
-    return f"python3 {shlex.quote(str(HOME / 'codex_dot_bridge.py'))} {command}".strip()
+    if os.name == "nt":
+        script = str((home or HOME) / "codex_dot_bridge.py").replace("'", "''")
+        return f"python -X utf8 '{script}' {command}".strip()
+    return f"python3 {shlex.quote(str((home or HOME) / 'codex_dot_bridge.py'))} {command}".strip()
 
 
 class RpcError(Exception):
@@ -2356,6 +2392,8 @@ def supervise_tunnel(cfg, port, stop):
     delay = 2
     while not stop.is_set():
         env = {"HOME": str(HOME), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
+        if os.name == "nt":
+            env = {key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP", "USERPROFILE", "PATH") if key in os.environ}
         proc = subprocess.Popen(tunnel_args(cfg, port), env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log("tunnel_start", pid=proc.pid)
@@ -2380,15 +2418,22 @@ def supervise_tunnel(cfg, port, stop):
         delay = min(delay * 2, 120)
 
 
-def tunnel_ready():
+def tunnel_ready(home=None):
     try:
-        url = urlsplit((HOME / "tunnel-health.url").read_text().strip())
+        url = urlsplit(((home or HOME) / "tunnel-health.url").read_text().strip())
         if url.hostname != "127.0.0.1":
             return False
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", url.port, timeout=2)) as conn:
-            conn.request("GET", "/readyz")
-            return conn.getresponse().status == 200
-    except (OSError, ValueError, http.client.HTTPException):
+            # /readyz can return 200 offline, before the first successful poll.
+            conn.request("GET", "/health?details=true")
+            response = conn.getresponse()
+            if response.status != 200:
+                return False
+            health = json.loads(response.read(65536))
+            plane = health["components"]["control-plane"]
+            return (health["ready"] is True and plane["status"] == "ok"
+                    and bool(plane["details"]["last_success"]))
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return False
 
 
@@ -2399,7 +2444,8 @@ def serve():
     relay = Relay(cfg)
     server = Server(relay, cfg["port"])
     stop = threading.Event()
-    threading.Thread(target=supervise_tunnel, args=(cfg, cfg["port"], stop), daemon=True).start()
+    tunnel = threading.Thread(target=supervise_tunnel, args=(cfg, cfg["port"], stop), daemon=True)
+    tunnel.start()
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     if os.name == "nt":
         def watch_stop():
@@ -2416,7 +2462,7 @@ def serve():
     finally:
         stop.set()
         server.server_close()
-        time.sleep(0.5)
+        tunnel.join(timeout=7)
 
 
 def provider_block(cfg):
@@ -2437,7 +2483,7 @@ def provider_block(cfg):
 
 
 def write_codex_config(cfg, remove=False):
-    text = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
+    text = CODEX_CONFIG.read_text(encoding="utf-8") if CODEX_CONFIG.exists() else ""
     pattern = re.compile(re.escape(BLOCK_START) + r".*?" + re.escape(BLOCK_END) + r"\n?", re.S)
     new = pattern.sub("", text)
     if not remove and f"[model_providers.{PROVIDER}]" in new:
@@ -2455,26 +2501,53 @@ def write_codex_config(cfg, remove=False):
 
 
 SKILL_MARK = "<!-- Written by codex-dot-bridge setup. Setup rewrites this file and uninstall removes it. -->"
+SKILL_WHO = """Delegate only when the user asks for {dot} or their Dot to do work. Match natural phrasing regardless of case.
+Ignore quoted examples, mentions in files, questions about the skill and requests to avoid delegation.
+
+{dot} is the user's ChatGPT Dot, reached through Codex Dot Bridge. Its work doesn't use the user's Codex usage, so let
+{dot} do the work: reading code, writing code, running tests. Your job is to plan, hand off, wait and review. Don't
+write the code yourself."""
+SKILL_WHO_TEAM = """Delegate only when the user asks for a Dot, by name or not, to do work. Match natural phrasing regardless of case.
+Ignore quoted examples, mentions in files, questions about the skill and requests to avoid delegation.
+
+The user's ChatGPT Dots are {names}, reached through Codex Dot Bridge. Their work doesn't use the user's Codex usage, so
+let them do the work: reading code, writing code, running tests, checking each other. Your job is to plan, hand off, wait
+and decide. Don't write the code yourself."""
+SKILL_ROUTING = """
+## Routing: the bridge picks the Dot
+
+- **Don't choose a Dot and don't ask the user which one.** `delegate` gives each task to a free Dot that is connected, and
+  prefers one that already knows the project. It prints which one took it. Any command works with any task ID.
+- A name alone ("use {first}") still means any free Dot. Add `--dot "{last}"` only when the user gives a certain Dot its
+  own part, or says that only that Dot may do it.
+- **Work on your own to the end.** Split the job, start every task that can run now, and wait for the first one. Each time
+  a task ends, start at once what it makes possible: its review, a fix, the next task. Ask the user only for a decision
+  that is really theirs.
+- **Let the Dots check each other.** When a task changed code, run `{cli} delegate --review <task ID>`.
+  Another Dot than the one that did the work checks it, in the same folder. Skip this for a trivial change. Give the
+  "Must fix" bugs to a new task in that folder, then review again. Don't spend tasks on "Unlikely" ones: tell the user.
+  Stop after two rounds and tell the user what is left.
+- `{cli} dots` shows each Dot and how much it does now. "Not answering" means it didn't start its last task: new tasks go
+  to another Dot for 30 minutes. Tell the user, so they can look at that Dot in ChatGPT.
+"""
+SKILL_CHECK = """4. Review the finished task: read the diff and run the tests. If something is wrong, start a new task in the same
+   folder that says exactly what to fix. Go back to step 3 until none of your tasks is left."""
+SKILL_CHECK_TEAM = """4. Have another Dot review a finished task (`delegate --review`), then read the diff and run the tests yourself. If
+   something is wrong, start a new task in the same folder that says exactly what to fix. Go back to step 3 until none of
+   your tasks is left."""
 SKILL_TEXT = """---
-name: {provider}-subagent
+name: {skill}
 description: {description}
 ---
 {mark}
 
-# {name} subagents
+# {title} subagents
 
-Delegate only when the user asks for {name} or their Dot to do work. Match natural phrasing regardless of case.
-Ignore quoted examples, mentions in files, questions about the skill and requests to avoid delegation.
-The user can have several Dots, and each one has its own `$<name>-subagent` skill and its own commands. Match the full
-name: a Dot named "{name} 2" isn't {name}. If the intended Dot is unclear, ask which one to use.
-
-{name} is the user's ChatGPT Dot, reached through Codex Dot Bridge. Its work doesn't use the user's Codex usage, so let
-{name} do the work: reading code, writing code, running tests. Your job is to plan, hand off, wait and review. Don't
-write the code yourself.
-
+{who}
+{routing}
 ## The loop
 
-1. Split the work into tasks that stand alone. {name} doesn't see this chat. Give each task the goal, the files, the
+1. Split the work into tasks that stand alone. {Dot} doesn't see this chat. Give each task the goal, the files, the
    limits, how to check the work (which tests to run) and what to report.
 2. Start each task. Pass the text through a quoted heredoc, so quotes, backticks and `$` stay as written. It prints a
    task ID at once:
@@ -2483,7 +2556,7 @@ write the code yourself.
    <the task>
    END_OF_TASK
    ```
-3. Wait for your own tasks. This one command blocks until one of them finishes, then prints {name}'s answer, the
+3. Wait for your own tasks. This one command blocks until one of them finishes, then prints the answer, the
    files that changed and, if it failed, the end of its log. Waiting costs you nothing, so don't poll, sleep or read
    files in between:
    ```sh
@@ -2492,8 +2565,7 @@ write the code yourself.
    For independent tasks with no follow-up until all finish, use `wait --all <task ID> <task ID>`. It prints each
    result as it arrives. Exit 1 means a task failed or stopped. Exit 124 means time ran out. Wait again for pending IDs.
    Give this command a long timeout (at least 25 minutes). If it prints "Still running", run it again.
-4. Review the finished task: read the diff and run the tests. If something is wrong, start a new task in the same
-   folder that says exactly what to fix. Go back to step 3 until none of your tasks is left.
+{check}
 5. If you used worktrees, run `{cli} worktrees`. Apply or drop every one of yours: you aren't done before that.
 6. Tell the user what was done and what you checked.
 
@@ -2501,14 +2573,14 @@ write the code yourself.
 
 - **failed**: read the end of the log. "Can't reach the bridge", "the bridge ended it" or "the bridge stopped" means
   the bridge needs the user: tell them to run `{cli} doctor` outside the sandbox. Don't retry the same task in a loop.
-- **A question from {name}** (the answer asks something): answer it yourself if the user already told you, else ask
+- **A question from {dot}** (the answer asks something): answer it yourself if the user already told you, else ask
   the user. Then start a new task in the same folder that repeats the question and gives the answer.
 - **Stuck or no longer needed**: stop it with `{cli} cancel <task ID>`.
 
 ## Several tasks at once
 
-Up to 6 tasks run at the same time when they are in different folders. Tasks in the same folder run one after another.
-A follow-up in the same folder starts fast, because {name} still has that project open.
+Up to {most} tasks run at the same time when they are in different folders. Tasks in the same folder run one after another.
+A follow-up in the same folder starts fast, because {dot} still has that project open.
 
 Use the project folder by default. Use a worktree only when two or more tasks must work in the same git repo at the same
 time and don't change the same files. Put small or related tasks (research questions too) in one task instead.
@@ -2528,57 +2600,100 @@ END_OF_TASK
   worktree. Apply one task at a time, then run the project's tests.
 - Work isn't needed: `{cli} drop <task ID>`. It removes the worktree without using its changes.
 - `wait` removes the worktree itself when a task is done and left no files in it.
-- A project has at most 6 worktrees. Apply or drop finished ones before you start more.
+- A project has at most {most} worktrees. Apply or drop finished ones before you start more.
 - New worktrees don't see applied work until it's committed. If the user doesn't want commits, do the next tasks in the
   project folder.
-
-## With another Dot
-
-When the user asks for several Dots, load each one's skill and split the work into independent tasks. A task ID belongs
-to the Dot that started it, so use that skill's commands to wait, cancel, apply and drop. Run one `wait` per Dot at the
-same time if you can. The Dots don't know about each other: never let two of them work in the same folder at the same
-time. Give each one its own folder, or use `--worktree`. To have one Dot check another's work, wait for the first one
-to finish, then start the review in the same folder and say it is a review.
 
 ## Sandbox
 
 These commands run outside the Codex sandbox, because `delegate` starts another Codex session and they keep their
 records in {home} and worktrees in {trees}. Ask to run them outside the sandbox. The task itself runs in Codex's workspace-write sandbox (the
 project folder, no network) unless the user's config.toml sets a sandbox_mode. In that sandbox `.git` is read-only,
-so {name} can change files but can't commit: you commit after your review, if the user wants commits.
+so {dot} can change files but can't commit: you commit after your review, if the user wants commits.
 """
 
 
 def codex_bin():
     """The Codex command line: the one inside the ChatGPT app (the version the bridge is tested with), else on PATH."""
+    if os.name == "nt":
+        native = shutil.which("codex.exe")
+        if native:
+            return native
+        # npm exposes a .cmd shim. Start the binary directly so cancellation owns the actual Codex process.
+        shim = shutil.which("codex.cmd")
+        if shim:
+            vendor = Path(shim).parent / "node_modules/@openai/codex/node_modules/@openai"
+            for exe in vendor.glob("codex-win32-*/vendor/*-pc-windows-msvc/bin/codex.exe"):
+                if exe.is_file():
+                    return str(exe)
+        return None
     for path in ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", shutil.which("codex")):
         if path and os.access(path, os.X_OK):
             return path
     return None
 
 
+def skill_names():
+    """names() of the Dots the skill covers, the one it is named after first."""
+    return [names(cfg) for _, cfg in dots_here()] or [(NAME, PROVIDER, MODEL_SLUG)]
+
+
+def skill_name():
+    """With many skills installed, Codex shows the model only their names (seen live), so the name must say what the user
+    says: "use my Dots" found nothing in pookie-subagent."""
+    covered = skill_names()
+    return f"{covered[0][1]}-dots" if len(covered) > 1 else f"{covered[0][1]}-subagent"
+
+
 def write_skill(remove=False):
-    """The ${provider}-subagent Codex skill: any Codex model can hand a task to the Dot. Returns True if it changed or holds."""
-    folder = CODEX_CONFIG.parent / "skills" / f"{PROVIDER}-subagent"
-    skill = folder / "SKILL.md"
-    if skill.exists() and SKILL_MARK not in skill.read_text(errors="replace"):
-        return False  # the user's own skill with this name
-    if remove:
+    """The Codex skill: any Codex model can hand a task to a Dot. One skill for all Dots, named after the first one: the
+    bridge picks the Dot. Returns True if it changed or holds."""
+    def path(name):
+        return CODEX_CONFIG.parent / "skills" / name / "SKILL.md"
+
+    def clear(name):  # False: the user's own skill with this name
+        skill = path(name)
         if skill.exists():
+            if SKILL_MARK not in skill.read_text(errors="replace"):
+                return False
             skill.unlink()
-            if not any(folder.iterdir()):
-                folder.rmdir()
+            if not any(skill.parent.iterdir()):
+                skill.parent.rmdir()
         return True
-    codex = codex_bin()
-    if not codex:
+
+    covered = skill_names()
+    if remove:
+        cleared = clear(f"{PROVIDER}-dots") and clear(f"{PROVIDER}-subagent")
+        if (NAME, PROVIDER, MODEL_SLUG) in covered:
+            return cleared
+    name, provider, _ = covered[0]
+    skill = path(skill_name())
+    if skill.exists() and SKILL_MARK not in skill.read_text(errors="replace"):
         return False
-    folder.mkdir(parents=True, exist_ok=True)
-    description = (f'Use for "ask {NAME}", "have {NAME}", "delegate to {NAME}", "use {NAME} subagents", '
-                   f'"use my Dot", "use my Dot’s subagents" or ${PROVIDER}-subagent to hand off coding tasks. '
+    if not codex_bin():
+        return False
+    for old in {f"{p}{end}" for _, p, _ in covered for end in ("-dots", "-subagent")} - {skill_name()}:
+        clear(old)
+    several, every = len(covered) > 1, [n for n, _, _ in covered]
+    asks = ", ".join(f'"ask {n}", "have {n}"' for n in every)
+    description = (f'Use for {asks}, "delegate to {name}", "use {name} subagents", "use my Dot", "use my Dot’s subagents"'
+                   + (', "use my Dots", "give it to whoever is free"' if several else "") +
+                   f' or ${skill_name()} to hand off coding tasks. '
+                   + ("The bridge picks a free Dot by itself. " if several else "") +
                    'Skip generic subagent requests, mentions and negated requests.')
-    atomic_write(skill, SKILL_TEXT.format(provider=PROVIDER, name=NAME, description=json.dumps(description, ensure_ascii=False),
-                                         cli=cli(), home=HOME, trees=worktrees(), mark=SKILL_MARK)
-                 .encode(), 0o644)
+    home = next((h for h, _ in dots_here()), HOME)
+    words = {"skill": skill_name(), "mark": SKILL_MARK, "description": json.dumps(description, ensure_ascii=False),
+             "cli": cli(home=home), "home": first_home(), "trees": worktrees(), "most": LANES * len(covered),
+             "title": "Dot" if several else name, "Dot": "The Dot" if several else name, "dot": "the Dot" if several else name}
+    who = SKILL_WHO_TEAM if several else SKILL_WHO
+    text = SKILL_TEXT.format(**words, who=who.format(**words, names=" and ".join(filter(None, [", ".join(every[:-1]), every[-1]]))),
+                             routing=SKILL_ROUTING.format(**words, first=name, last=every[-1]) if several else "",
+                             check=(SKILL_CHECK_TEAM if several else SKILL_CHECK).format(**words))
+    if os.name == "nt":
+        text = text.replace("a quoted heredoc", "a PowerShell single-quoted here-string").replace("```sh", "```powershell")
+        text = re.sub(r"(?m)^( *)(.+) <<'END_OF_TASK'\n *<the task>\n *END_OF_TASK$", r"@'\n<the task>\n'@ | \2", text)
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(skill, text.encode(), 0o644)
     return True
 
 
@@ -2602,8 +2717,14 @@ def user_sandbox():
 
 
 def worktrees():
-    """Where delegate --worktree works. Not inside HOME: the Dot may not read the bridge's own folder."""
-    return HOME.resolve().with_name(HOME.resolve().name + "-worktrees")
+    """Where delegate --worktree works, for all Dots. Not inside HOME: a Dot may not read a bridge's own folder."""
+    home = first_home().resolve()
+    return home.with_name(home.name + "-worktrees")
+
+
+def tasks():
+    """The records of the delegated tasks of all Dots."""
+    return first_home() / "delegated"
 
 
 def git(folder, *args, **kw):
@@ -2652,7 +2773,7 @@ def worktree_of(folder):
 
 
 def add_worktree(folder, task_id):
-    """A worktree of the folder's repo at its last commit, for one task. The paths are reused (<repo>/1 to 6), so the
+    """A worktree of the folder's repo at its last commit, for one task. The paths are reused (<repo>/1 to 6 for each Dot), so the
     project never fills the disk or the lanes, and no branch is made. Returns the folder to work in."""
     if worktree_of(folder)[0]:
         raise SystemExit(f"{folder} is already a worktree of the bridge. Leave out --worktree.")
@@ -2663,9 +2784,10 @@ def add_worktree(folder, task_id):
     base = head.stdout.decode().strip()
     if re.search(rb"(?m)^160000 ", git(project, "ls-tree", "-r", base).stdout):  # git doesn't track work inside them
         raise SystemExit(f"{project} has git submodules, which --worktree doesn't support. Leave out --worktree.")
+    most = LANES * (len(dots_here()) or 1)
     pool = worktrees() / f"{slug(project.name)}-{hashlib.sha256(str(project).encode()).hexdigest()[:8]}"
     with pool_lock(pool):
-        for tree in (pool / str(n) for n in range(1, LANES + 1)):
+        for tree in (pool / str(n) for n in range(1, most + 1)):
             if tree.with_suffix(".json").exists() and not dict(tree_records()).get(tree, {}).get("removing"):
                 continue
             if tree.exists() and not clear_folder(tree, project):
@@ -2679,7 +2801,7 @@ def add_worktree(folder, task_id):
                 raise SystemExit(f"git couldn't make the worktree: {said(made)}" if made.returncode else
                                  f"{folder} isn't in the last commit of {project}. Commit it, or leave out --worktree.")
             return work
-    raise SystemExit(f"All {LANES} worktrees of {project} are in use. Apply or drop one first:\n{open_worktrees(project)}")
+    raise SystemExit(f"All {most} worktrees of {project} are in use. Apply or drop one first:\n{open_worktrees(project)}")
 
 
 def clear_folder(tree, project):
@@ -2713,7 +2835,7 @@ def remove_worktree(tree, project):
 def tree_tasks(record):
     """The delegated tasks that worked in this worktree since it was made."""
     found = []
-    for path in (HOME / "delegated").glob("*/meta.json"):
+    for path in tasks().glob("*/meta.json"):
         meta = json.loads(path.read_text())
         if meta.get("worktree") == record["id"]:
             found.append((meta["started"], path.parent))
@@ -2734,7 +2856,7 @@ def open_worktrees(project=None):
 @contextlib.contextmanager
 def finished_tree(task_id):
     """(box, worktree, record) of a task whose worktree is still there and idle, with the project locked."""
-    box = HOME / "delegated" / task_id
+    box = tasks() / task_id
     known = (box / "meta.json").exists()
     # A delegate stopped halfway has a worktree and no meta.json. An ID, not the path: a newer task may use the path.
     use = json.loads((box / "meta.json").read_text()).get("worktree") if known else task_id
@@ -2875,10 +2997,117 @@ def drop(task_id):
                  else "It had no changes."))
 
 
-def delegate(task, cwd, cfg=None, worktree=False):
-    """Start a task on the Dot in its own Codex session, in the background. Prints its ID at once."""
-    cfg = cfg or load_config()
-    task, folder = (task or "").strip(), Path(cwd).expanduser().resolve()
+QUIET_S = 30 * 60  # a Dot that didn't start its last task gets new ones only after this, if another Dot can take them
+
+
+def look_at(home, cfg, running):
+    """What routing must know about a Dot: why it can't work now, if it answers, its load, and where it works."""
+    dot = {"home": home, "cfg": cfg, "name": names(cfg)[0], "quiet": False, "last": 0, "warm": set(),
+           "roots": {project_root(m["cwd"]) for m in running}, "load": len(running), "why": None}
+    rows, subs = [], 0
+    if (home / "state.sqlite").exists():
+        with contextlib.closing(sqlite3.connect(home / "state.sqlite")) as db, contextlib.suppress(sqlite3.OperationalError):
+            subs = db.execute("SELECT COUNT(*) FROM subs WHERE expires>?", (now(),)).fetchone()[0]
+            rows = db.execute("SELECT state, COALESCE(root, cwd), lane, created, claimed, touched FROM jobs "
+                              "ORDER BY created DESC LIMIT 200").fetchall()
+    if not relay_up(cfg):  # what it had open ended with it
+        rows = [r for r in rows if r[0] not in OPEN]
+        dot["why"] = "its bridge isn't running"
+        return dot
+    dot["why"] = "its tunnel isn't connected" if not tunnel_ready(home) else None if subs else "it has no subscription"
+    working = {lane for state, _, lane, *_ in rows if state == "active"}
+    is_open = [r for r in rows if r[0] in OPEN]
+    dot["roots"] |= {r[1] for r in is_open}
+    dot["load"] = max(dot["load"], len(is_open))  # a delegated task is also an open job: count it once
+    dot["last"] = rows[0][3] if rows else 0
+    dot["warm"] = {r[1] for r in rows if now() - r[5] < PARK_S}  # its run may still wait there: a follow-up starts fast
+    ended = next((r for r in rows if r[0] != "queued"), None)
+    dot["quiet"] = (any(r[0] == "queued" and r[2] not in working and now() - r[3] > PICKUP_WAKE_S for r in rows)
+                    or bool(ended) and ended[0] == "expired" and ended[4] is None and now() - ended[5] < QUIET_S)
+    return dot
+
+
+def look_around():
+    running = {}
+    for path in tasks().glob("*/meta.json"):
+        if not _outcome(path.parent):
+            meta = json.loads(path.read_text())
+            running.setdefault(meta.get("dot") or first_home().name, []).append(meta)
+    return [look_at(home, cfg, running.get(home.name, [])) for home, cfg in team()]
+
+
+def dots():
+    """One line per Dot: can it take a task, and how much it does now."""
+    return "\n".join(f"{d['name']}: " + (f"can't work, {d['why']}. Check it with: {cli('doctor', d['home'])}" if d["why"] else
+                     f"{'not answering' if d['quiet'] else 'ready'}, {d['load']} of {d['cfg']['lanes']} tasks")
+                     for d in look_around())
+
+
+def route(folder, worktree=False, only=None, author=None):
+    """The Dot that gets a task: a connected one that answers, with the least work, best one that knows the project.
+    only: the user named it. author: it did the work this task reviews, so another one gets it if it can."""
+    around = look_around()
+    root = project_root(str(folder))
+    if only:
+        found = [d for d in around if slug(d["name"]) == slug(only)]
+        if not found:
+            raise SystemExit(f"No Dot named {only}. You have: {', '.join(d['name'] for d in around)}.")
+    else:
+        found = around
+    here = [] if worktree else [d for d in around if root in d["roots"]]
+    if here:  # one bridge keeps the order of the tasks in a folder; two would let the Dots overwrite each other
+        if not only and here[0]["home"].name != author:
+            found = here
+        elif here[0] not in found or here[0]["home"].name == author:
+            raise SystemExit(f"{here[0]['name']} is working in {folder} now. Wait for that task first"
+                             + (". Then start the review." if author else ", or use --worktree."))
+    ready = [d for d in found if not d["why"]]
+    if not ready:
+        raise SystemExit("No Dot can take this task now. " + " ".join(
+            f"{d['name']}: {d['why']}. Check it with: {cli('doctor', d['home'])}." for d in found) + f" {OUTSIDE}")
+    return min(ready, key=lambda d: (d["quiet"], d["load"] >= d["cfg"]["lanes"], d["home"].name == author, d["load"],
+                                     root not in d["warm"], d["last"]))
+
+
+REVIEW = """Review the finished work in this folder. Don't change any project file: report only.
+Read the task it was done for (below) and the changes ({diff}, and new files in git status). Run the tests. Try cases the
+tests don't cover. Report each real bug with the file and line, the input and the wrong result, the most serious first.
+Put bugs that real use can hit under "Must fix". Put the rest (extreme or made-up input) under "Unlikely", one line each.
+Leave out style. If you find no bug, say so.
+{focus}
+The task it was done for:
+{task}"""
+
+
+def review_of(task_id, focus):
+    """(folder, task text, home name of the Dot that did it) for a review of a finished task."""
+    box = tasks() / task_id
+    if not (box / "meta.json").exists():
+        raise SystemExit(f"No task {task_id}.")
+    if not _outcome(box):
+        raise SystemExit(f"Task {task_id} still runs. Wait for it first.")
+    meta = json.loads((box / "meta.json").read_text())
+    folder, diff = meta["cwd"], "git diff HEAD"
+    if "worktree" in meta:
+        record = worktree_of(folder)[1]
+        if record and record["id"] == meta["worktree"] and not record.get("removing"):
+            diff = f"git diff {record['base'][:12]}"
+        elif meta.get("project"):  # applied: the work is in the project now
+            folder = meta["project"]
+        else:
+            raise SystemExit(f"The worktree of task {task_id} was removed. Start a normal task in the project folder.")
+    text = REVIEW.format(diff=diff, focus=f"Look at this first: {focus}\n" if focus else "", task=(box / "task.md").read_text(encoding="utf-8"))
+    return folder, text, meta.get("dot") or first_home().name
+
+
+def delegate(task, cwd=None, cfg=None, worktree=False, only=None, review=None):
+    """Start a task on a Dot in its own Codex session, in the background. Prints its ID at once."""
+    author = None
+    if review:
+        if worktree:
+            raise SystemExit("A review works in the folder of the task it reviews. Leave out --worktree.")
+        cwd, task, author = review_of(review, (task or "").strip())
+    task, folder = (task or "").strip(), Path(cwd or os.getcwd()).expanduser().resolve()
     if not task:
         raise SystemExit("Give the task as text, or pipe it in.")
     if not folder.is_dir():
@@ -2886,11 +3115,32 @@ def delegate(task, cwd, cfg=None, worktree=False):
     codex = codex_bin()
     if not codex:
         raise SystemExit("Couldn't find the Codex command line. Install the Codex CLI.")
-    if not relay_up(cfg):  # else codex exec retries forever and wait never ends
-        raise SystemExit(f"Can't reach the bridge on 127.0.0.1:{cfg['port']}. {OUTSIDE} If it already runs outside, "
-                         f"check the bridge with: {cli('doctor')}")
+    if cfg or len(dots_here()) < 2:
+        home, cfg = HOME, cfg or load_config()
+        if only and slug(only) != slug(names(cfg)[0]):
+            raise SystemExit(f"No Dot named {only}. You have: {names(cfg)[0]}.")
+        if not relay_up(cfg):  # else codex exec retries forever and wait never ends
+            raise SystemExit(f"Can't reach the bridge on 127.0.0.1:{cfg['port']}. {OUTSIDE} If it already runs outside, "
+                             f"check the bridge with: {cli('doctor')}")
+        return start(task, folder, codex, home, cfg, worktree, review)
+    try:
+        with pool_lock(tasks()):  # one at a time: two tasks started together must not both see the same Dot as free
+            dot = route(folder, worktree, only, author)
+            if dot["quiet"]:
+                print(f"Note: {dot['name']} didn't start its last task. If this one doesn't start either, open {dot['name']} in ChatGPT.")
+            if author == dot["home"].name and not only:
+                print(f"Note: no other Dot can take this review now, so {dot['name']} checks its own work.")
+            start(task, folder, codex, dot["home"], dot["cfg"], worktree, review)
+    except OSError as e:
+        if not cannot_write(e):
+            raise
+        raise SystemExit(f"Can't write to {tasks()} or {worktrees()}. {OUTSIDE}")
+
+
+def start(task, folder, codex, home, cfg, worktree, review):
+    name, provider, model = names(cfg)
     task_id = secrets.token_hex(3)
-    box = HOME / "delegated" / task_id
+    box = tasks() / task_id
     try:
         box.mkdir(parents=True)
         if worktree:
@@ -2907,12 +3157,14 @@ def delegate(task, cwd, cfg=None, worktree=False):
             if changed:
                 print(f"Note: the worktree has the last commit only. {len(changed)} uncommitted change(s) in the project "
                       "are not in it.")
-        (box / "task.md").write_text(task)
+        (box / "task.md").write_text(task, encoding="utf-8")
     except OSError as e:
         if not cannot_write(e):
             raise
-        raise SystemExit(f"Can't write to {HOME / 'delegated'} or {worktrees()}. {OUTSIDE}")
-    meta = {"id": task_id, "cwd": str(folder), "started": now()}
+        raise SystemExit(f"Can't write to {tasks()} or {worktrees()}. {OUTSIDE}")
+    meta = {"id": task_id, "cwd": str(folder), "started": now(), "dot": home.name, "name": name}
+    if review:
+        meta["reviews"] = review
     tree = worktree_of(folder)[0]
     with pool_lock(tree.parent) if tree else contextlib.nullcontext():
         record = worktree_of(folder)[1]
@@ -2920,14 +3172,15 @@ def delegate(task, cwd, cfg=None, worktree=False):
             raise SystemExit(f"The worktree {tree} was just removed. Start the task with --worktree again.")
         if tree:
             meta["worktree"] = record["id"]  # tells this use of the path from a later one
+            meta["project"] = record["project"]  # where its work is after apply
         atomic_write(box / "meta.json", json.dumps(meta).encode())
     # Codex's default sandbox for exec is read-only: the Dot could change nothing. Use workspace-write (the project
     # folder, no network) unless the user's config.toml chose a sandbox. Quote the provider: "123" must stay a string.
-    run = [codex, "exec", "--json", "--skip-git-repo-check", "-m", MODEL_SLUG, "-c", f'model_provider="{PROVIDER}"',
+    run = [codex, "exec", "--json", "--skip-git-repo-check", "-m", model, "-c", f'model_provider="{provider}"',
            *([] if user_sandbox() else ["-s", "workspace-write"]), "-C", str(folder), "-o", str(box / "result.md"), "-"]
     if os.name == "nt":
         with (box / "task.md").open("rb") as task_file, (box / "events.jsonl").open("wb") as events, (box / "log.txt").open("wb") as errors:
-            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", *run],
+            proc = subprocess.Popen([sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "_worker", *run],
                                     cwd=box, stdin=task_file,
                                     stdout=events, stderr=errors, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
@@ -2939,7 +3192,7 @@ def delegate(task, cwd, cfg=None, worktree=False):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     threading.Thread(target=proc.wait, daemon=True).start()
     atomic_write(box / "meta.json", json.dumps({**meta, "pid": proc.pid}).encode())
-    print(f"Started task {task_id} on {NAME} in {folder}.\nWait for it with: {cli('wait')}")
+    print(f"Started task {task_id} on {name} in {folder}.\nWait for it with: {cli('wait')}")
 
 
 def windows_worker(run):
@@ -3038,11 +3291,12 @@ def _report(box, outcome):
     meta = json.loads((box / "meta.json").read_text())
     folder = meta["cwd"]
     ended = (box / "exit").stat().st_mtime if (box / "exit").exists() else now()
-    lines = [f"== Task {meta['id']} {outcome} in {took(ended - meta['started'])} ({folder})"]
+    name = meta.get("name") or NAME
+    lines = [f"== Task {meta['id']} {outcome} in {took(ended - meta['started'])} on {name} ({folder})"]
     answer = (box / "result.md").read_text(errors="replace").strip() if (box / "result.md").exists() else ""
     if answer:
         more = f"\n… (the full answer is in {box / 'result.md'})" if len(answer) > ANSWER_SHOWN else ""
-        lines += [f"{NAME}'s answer:", answer[:ANSWER_SHOWN] + more]
+        lines += [f"{name}'s answer:", answer[:ANSWER_SHOWN] + more]
     tree, record = worktree_of(folder)
     if tree and record["id"] == meta.get("worktree"):
         lines += _report_tree(meta["id"], outcome, tree, record)
@@ -3050,6 +3304,8 @@ def _report(box, outcome):
         changed = subprocess.run(["git", "-C", folder, "status", "--short"], capture_output=True, text=True, timeout=30)
         if changed.returncode == 0:
             lines += [f"Changed files in {folder} (git status --short):", changed.stdout.rstrip() or "(none)"]
+    if outcome == "done" and "reviews" not in meta and len(dots_here()) > 1:
+        lines.append(f"If it changed files, have another Dot check them before you use them: {cli('delegate --review ' + meta['id'])}")
     if outcome != "done":
         errors = []
         if (box / "events.jsonl").exists():  # codex exec --json reports turn errors as events
@@ -3075,24 +3331,29 @@ def _thread(box):
 
 def bridge_cancel(cfg, session):
     """Ask the bridge to end this Codex session's open turn, as Stop in Codex does. True if the bridge answered."""
-    if not session:
+    if not session or not cfg:
         return False
     try:
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=5)) as conn:
             conn.request("POST", "/cancel", json.dumps({"session": session}).encode(),
                          {"Content-Type": "application/json", "Host": f"127.0.0.1:{cfg['port']}",
-                          CODEX_HEADER: cfg["codex_token"]})
+                          codex_header(names(cfg)[1]): cfg["codex_token"]})
             return conn.getresponse().status == 200
     except OSError:
         return False
 
 
+def config_of(box, cfg=None):
+    """The config of the Dot a delegated task runs on, or None if that Dot was removed."""
+    home = json.loads((box / "meta.json").read_text()).get("dot") or first_home().name
+    return (cfg or load_config()) if home == HOME.name else next((c for h, c in team() if h.name == home), None)
+
+
 def cancel(ids, cfg=None):
     """Stop delegated tasks that are still running."""
-    cfg = cfg or load_config()
     code = 0
     for task_id in ids:
-        box = HOME / "delegated" / task_id
+        box = tasks() / task_id
         if not (box / "meta.json").exists():
             print(f"No task {task_id}.")
             code = 1
@@ -3100,7 +3361,7 @@ def cancel(ids, cfg=None):
         if _outcome(box):
             print(f"Task {task_id} already ended.")
             continue
-        told = bridge_cancel(cfg, _thread(box))  # ends the bridge's turn now, so the project is free at once
+        told = bridge_cancel(config_of(box, cfg), _thread(box))  # ends the bridge's turn now, so the project is free at once
         try:
             if os.name == "nt":
                 atomic_write(box / "exit", b"cancelled")
@@ -3133,7 +3394,7 @@ BRIDGE_DOWN_S = 60  # a bridge gone this long while tasks run: they can't finish
 
 def wait(ids=None, timeout=WAIT_S, cfg=None, wait_all=False):
     """Block until a delegated task finishes, then report it (each result once). Costs the caller nothing meanwhile."""
-    root = HOME / "delegated"
+    root = tasks()
     boxes = sorted((b for b in root.iterdir() if (b / "meta.json").exists()), key=lambda b: b.stat().st_mtime) \
         if root.is_dir() else []
     if ids:
@@ -3146,15 +3407,20 @@ def wait(ids=None, timeout=WAIT_S, cfg=None, wait_all=False):
     if not pending:
         print(f"No tasks to wait for. Start one with: {cli('delegate --cwd <folder> <task>')}")
         return 0
-    cfg = cfg or load_config()
     failed = False
-    end, down_since, checked = now() + timeout, None, 0
+    end, down_since, checked = now() + timeout, {}, 0
     while True:
         if now() - checked >= min(5, BRIDGE_DOWN_S):
             checked = now()
-            down_since = None if relay_up(cfg) else (down_since or now())
-            if down_since and now() - down_since >= BRIDGE_DOWN_S:
-                for box in pending:
+            bridges = {}  # each Dot has its own bridge: port -> its tasks
+            for box in pending:
+                its = config_of(box, cfg)
+                bridges.setdefault(its and its["port"], (its, []))[1].append(box)
+            for port, (its, boxes) in bridges.items():
+                down_since[port] = None if its and relay_up(its) else (down_since.get(port) or now())
+                if not down_since[port] or now() - down_since[port] < BRIDGE_DOWN_S:
+                    continue
+                for box in boxes:
                     if not _outcome(box):
                         try:
                             if os.name != "nt":
@@ -3311,7 +3577,7 @@ def windows_task(remove=False):
             raise SystemExit("The existing bridge is still running.")
     marker.unlink(missing_ok=True)
     name = "CodexDotBridge-" + hashlib.sha256(os.path.normcase(str(HOME.resolve())).encode()).hexdigest()[:16]
-    args = subprocess.list2cmdline([str(HOME / "codex_dot_bridge.py"), "serve"])
+    args = subprocess.list2cmdline(["-X", "utf8", str(HOME / "codex_dot_bridge.py"), "serve"])
     script = r"""
 $ErrorActionPreference = 'Stop'
 $name = $env:BRIDGE_TASK
@@ -3328,7 +3594,8 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
 Start-ScheduledTask -TaskName $name
 """
-    env = dict(os.environ, BRIDGE_TASK=name, BRIDGE_ARGS=args, BRIDGE_PYTHON=sys.executable,
+    background = Path(sys.executable).with_name("pythonw.exe")
+    env = dict(os.environ, BRIDGE_TASK=name, BRIDGE_ARGS=args, BRIDGE_PYTHON=str(background) if background.is_file() else sys.executable,
                BRIDGE_REMOVE=str(int(remove)))
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                    env=env, timeout=60, check=True)
@@ -3342,7 +3609,7 @@ def install(cfg=None):
     if not installed.exists() or installed.resolve() != me:
         atomic_write(installed, me.read_bytes(), 0o700)
     write_codex_config(cfg)
-    if os.name == "nt":
+    if sys.platform == "win32":
         windows_task()
     elif sys.platform == "linux":
         install_systemd(installed)
@@ -3356,6 +3623,8 @@ def install(cfg=None):
 
 
 def service_log():
+    if os.name == "nt":
+        return str(HOME / "bridge.log")
     return f"journalctl --user -u {UNIT.name}" if sys.platform == "linux" else str(HOME / "daemon.err")
 
 
@@ -3370,7 +3639,9 @@ def save_tunnel(tunnel_id, key):
     cfg["tunnel_id"] = tunnel_id
     atomic_write(HOME / "config.json", json.dumps(cfg, indent=2).encode())
     (HOME / "tunnel-health.url").unlink(missing_ok=True)
-    if sys.platform == "linux":
+    if sys.platform == "win32":
+        windows_task()
+    elif sys.platform == "linux":
         systemctl("restart", UNIT.name)
     else:
         launchctl("kickstart", "-k", f"gui/{os.getuid()}/{LAUNCH_LABEL}")
@@ -3391,9 +3662,9 @@ def connect(tunnel_id, key_file=None):
 
 def relay_up(cfg):
     try:
-        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)) as conn:
-            conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
-            return conn.getresponse().status == 200
+        conn = http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)
+        conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
+        return conn.getresponse().status == 200
     except OSError:
         return False
 
@@ -3468,7 +3739,7 @@ def speed(pickups):
 def checks(cfg):
     """(ok, what, how to fix) for every piece, in setup order."""
     state = read_state()
-    codex_text = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
+    codex_text = CODEX_CONFIG.read_text(encoding="utf-8") if CODEX_CONFIG.exists() else ""
     installed = (HOME / "codex_dot_bridge.py").exists() and (os.name == "nt" or (UNIT if sys.platform == "linux" else PLIST).exists())
     up = relay_up(cfg)
     provider = BLOCK_START in codex_text and f"[model_providers.{PROVIDER}]" in codex_text and cfg["codex_token"] in codex_text
@@ -3534,7 +3805,7 @@ def status():
     cfg = load_config()
     state = read_state()
     out = {"bridge_running": relay_up(cfg), "port": cfg["port"], "name": NAME, "model": DISPLAY_NAME,
-           "codex_provider_installed": BLOCK_START in (CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""),
+           "codex_provider_installed": BLOCK_START in (CODEX_CONFIG.read_text(encoding="utf-8") if CODEX_CONFIG.exists() else ""),
            "tunnel_configured": bool(cfg.get("tunnel_id")), "tunnel_ready": tunnel_ready(),
            "dot_subscribed": bool(state["subs"]), "subscriptions": [f"lane {l}" if l else "all lanes" for l, _ in state["subs"]],
            "open_tasks": state["open"], "lanes": {f"lane {k}": Path(v).name for k, v in state["lanes"].items()
@@ -3569,7 +3840,13 @@ def wait_until(check, what, timeout=None):
     while not check():
         if timeout is not None and now() > end:
             return False
-        if interactive and select.select([sys.stdin], [], [], 2)[0]:
+        if interactive and sys.platform == "win32":
+            import msvcrt
+            for _ in range(20):
+                if msvcrt.kbhit() and msvcrt.getwch() in ("\r", "\n"):
+                    return check()
+                time.sleep(0.1)
+        elif interactive and select.select([sys.stdin], [], [], 2)[0]:
             sys.stdin.readline()
             return check()
         if not interactive:
@@ -3580,15 +3857,19 @@ def wait_until(check, what, timeout=None):
 def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
     """Everything in order. Safe to run again: finished steps are skipped."""
     if sys.platform not in ("darwin", "linux", "win32"):
-        raise SystemExit("Codex Dot Bridge runs on macOS and Linux.")
+        raise SystemExit("Codex Dot Bridge runs on macOS, Linux and Windows.")
     if sys.version_info < (3, 9):
         raise SystemExit("Codex Dot Bridge needs Python 3.9 or newer.")
+    if sys.platform == "win32" and not codex_bin():
+        raise SystemExit("Install Codex CLI and put codex.exe on PATH.")
     if sys.platform == "linux":
         systemctl("show", "--property=Version")
         if not shutil.which("codex"):
             raise SystemExit("Install the Codex CLI and put codex on your PATH.")
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     cfg = load_config()
+    if cfg.pop("removed", None):
+        atomic_write(HOME / "config.json", json.dumps(cfg, indent=2).encode())
     print(f"Codex Dot Bridge {VERSION}: use your ChatGPT Dot as a model in Codex.\n")
 
     print("1/6 Your Dot")
@@ -3604,7 +3885,7 @@ def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
                                  "In Codex, switch to your usual provider and model first, then run setup again.")
             write_skill(remove=True)  # the old name's $…-subagent skill
             if (HOME / "state.sqlite").exists():  # they deliver the old event name: subscribe again with the new one
-                with sqlite3.connect(HOME / "state.sqlite") as db:
+                with contextlib.closing(sqlite3.connect(HOME / "state.sqlite")) as db, db:
                     db.execute("DELETE FROM subs")
             renamed = f"{NAME} ({old_provider}.task.queued)"
         cfg["name"] = new
@@ -3623,19 +3904,17 @@ def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
     if install_tunnel_client():
         print(f"  ✓ Installed tunnel-client {TUNNEL_CLIENT} (checksum verified)")
     install(cfg)
-    if os.name == "nt":
-        print("Started the Windows logon task. Live tunnel setup is disabled in this test build.")
-        return 0
     print(f"  ✓ Running, and Codex has the provider '{PROVIDER}'")
+    skill = skill_name()
     if write_skill():
-        print(f"  ✓ Codex skill ${PROVIDER}-subagent: any model in Codex can hand a task to {NAME}")
+        print(f"  ✓ Codex skill ${skill}: any model in Codex can hand a task to {NAME}")
     else:
-        print(f"  ! Skipped the Codex skill ${PROVIDER}-subagent: no Codex command line found, or you have your own skill "
+        print(f"  ! Skipped the Codex skill ${skill}: no Codex command line found, or you have your own skill "
               "with that name")
 
     print("4/6 OpenAI tunnel (lets ChatGPT reach the bridge without opening a port)")
     if cfg.get("tunnel_id") and (HOME / "secrets/tunnel-key").exists() and not tunnel_id and wait_until(
-            tunnel_ready, "the tunnel", timeout=30):
+            tunnel_ready, "the tunnel", timeout=90):
         print(f"  ✓ Connected ({cfg['tunnel_id']})")
     else:
         if not tunnel_id:
@@ -3715,7 +3994,7 @@ def setup(name=None, tunnel_id=None, key_file=None, assume_yes=False):
 
 def uninstall():
     cfg = load_config()
-    text = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
+    text = CODEX_CONFIG.read_text(encoding="utf-8") if CODEX_CONFIG.exists() else ""
     selected = codex_selects(PROVIDER, MODEL_SLUG) if BLOCK_START in text else None
     if selected:
         raise SystemExit(f"Before uninstalling, switch to your usual provider and model in Codex. "
@@ -3732,6 +4011,7 @@ def uninstall():
         launchctl("bootout", f"gui/{os.getuid()}/{LAUNCH_LABEL}")
         PLIST.unlink(missing_ok=True)
     write_codex_config(cfg, remove=True)
+    atomic_write(HOME / "config.json", json.dumps({**cfg, "removed": True}, indent=2).encode())
     write_skill(remove=True)
     print(f"Stopped the bridge and removed the Codex provider and skill. Your data stays in {HOME}: delete it to remove everything.\n"
           + (f"These worktrees still hold work:\n{open_worktrees()}\n" if open_worktrees() else "") +
@@ -3745,8 +4025,11 @@ USAGE = """Codex Dot Bridge: use your ChatGPT Dot as a model in Codex.
   doctor                    check every piece and say how to fix what's broken
   status                    the same facts as JSON
   connect TUNNEL_ID [KEY_FILE]  change the tunnel (KEY_FILE holds the API key; typed hidden if left out)
-  delegate [--cwd DIR] [--worktree] TASK  start TASK on your Dot in the background (TASK can also come on stdin);
-                            --worktree gives it its own copy of the git repo, for tasks that run at the same time
+  delegate [--cwd DIR] [--worktree] [--dot NAME] TASK  start TASK in the background on your Dot, or with several Dots on
+                            a free one (TASK can also come on stdin); --worktree gives it its own copy of the git repo,
+                            for tasks that run at the same time; --dot picks the Dot yourself
+  delegate --review ID [FOCUS]  have a Dot check the finished task ID: another Dot than the one that did it, if it can
+  dots                      list your Dots: ready or not, and how many tasks each one has
   wait [--timeout S] [ID…]  report the first finished tasks. Add --all with explicit IDs to wait for all of them
   cancel ID…                stop delegated tasks that still run
   apply ID                  put a --worktree task's changes in the project (uncommitted) and remove its worktree
@@ -3758,8 +4041,10 @@ USAGE = """Codex Dot Bridge: use your ChatGPT Dot as a model in Codex.
 
 
 def main(argv):
-    if sys.platform == "win32" and argv[1:2] == ["connect"]:
-        raise SystemExit("Live tunnels are not enabled in this test build.")
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
     os.umask(0o077)
     cmd, rest = (argv[1] if len(argv) > 1 else "help"), argv[2:]
     if os.name == "nt" and cmd == "_worker":
@@ -3786,16 +4071,27 @@ def main(argv):
         status()
     elif cmd == "uninstall":
         uninstall()
-    elif cmd in ("delegate", "wait", "cancel", "apply", "drop", "worktrees") and ("-h" in rest or "--help" in rest):
+    elif cmd in ("delegate", "wait", "cancel", "apply", "drop", "worktrees", "dots") and ("-h" in rest or "--help" in rest):
         print(USAGE)  # else `delegate --help` would send "--help" to the Dot as a task
     elif cmd == "delegate":
-        cfg = load_config()
-        cwd = rest[rest.index("--cwd") + 1] if "--cwd" in rest[:-1] else os.getcwd()
-        words = [w for i, w in enumerate(rest) if w not in ("--cwd", "--worktree") and (i == 0 or rest[i - 1] != "--cwd")]
+        opts, words, args = {}, [], iter(rest)
+        for word in args:
+            if word in ("--cwd", "--dot", "--review"):
+                opts[word] = next(args, None)
+                if not opts[word]:
+                    raise SystemExit(f"{word} needs a value.")
+            elif word == "--worktree":
+                opts[word] = True
+            else:
+                words.append(word)
         if words and words[0].startswith("-"):
-            raise SystemExit(f"Unknown option {words[0]}. Usage: {cli('delegate [--cwd DIR] [--worktree] TASK')}, "
+            raise SystemExit(f"Unknown option {words[0]}. Usage: {cli('delegate [--cwd DIR] [--worktree] [--dot NAME] TASK')}, "
                              "or pass the task on stdin.")
-        delegate(" ".join(words) if words else sys.stdin.read(), cwd, cfg, worktree="--worktree" in rest)
+        # A review needs no text, so it doesn't wait for stdin.
+        text = " ".join(words) if words or "--review" in opts else sys.stdin.read()
+        delegate(text, opts.get("--cwd"), worktree="--worktree" in opts, only=opts.get("--dot"), review=opts.get("--review"))
+    elif cmd == "dots" and not rest:
+        print(dots())
     elif cmd == "cancel" and rest:
         sys.exit(cancel(rest, load_config()))
     elif cmd in ("apply", "drop") and rest and (cmd == "drop" or len(rest) == 1):

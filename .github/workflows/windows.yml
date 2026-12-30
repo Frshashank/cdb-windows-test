@@ -39,7 +39,7 @@ jobs:
         run: python codex_dot_bridge.py --help
       - name: Real Codex and local MCP tests
         if: success() || failure()
-        run: python -m unittest -v test_codex_dot_bridge.Lanes.test_six_projects test_codex_dot_bridge.SeveralDots test_codex_dot_bridge.Security test_codex_dot_bridge.Protocol test_codex_dot_bridge.EndToEnd test_codex_dot_bridge.Native.test_native_tools_without_a_models_cache test_codex_dot_bridge.Native.test_windows_paths_and_line_endings test_codex_dot_bridge.Failures.test_delivery_failure_is_reported test_codex_dot_bridge.Failures.test_pookie_never_starts test_codex_dot_bridge.Failures.test_pookie_goes_silent test_codex_dot_bridge.Lanes.test_follow_ups_go_straight_to_the_run_that_waits
+        run: python -m unittest -v test_codex_dot_bridge.Lanes.test_six_projects test_codex_dot_bridge.SeveralDots test_codex_dot_bridge.Routing.test_one_skill_for_all_dots test_codex_dot_bridge.Routing.test_the_command_line_options test_codex_dot_bridge.Security test_codex_dot_bridge.Protocol test_codex_dot_bridge.EndToEnd test_codex_dot_bridge.Native.test_native_tools_without_a_models_cache test_codex_dot_bridge.Native.test_windows_paths_and_line_endings test_codex_dot_bridge.Failures.test_delivery_failure_is_reported test_codex_dot_bridge.Failures.test_pookie_never_starts test_codex_dot_bridge.Failures.test_pookie_goes_silent test_codex_dot_bridge.Lanes.test_follow_ups_go_straight_to_the_run_that_waits
       - name: Measure six lanes and overload with isolated projects
         if: success() || failure()
         run: |

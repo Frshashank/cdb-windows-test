@@ -4,6 +4,7 @@ Only ChatGPT's side is simulated: the webhook receiver (FakeChatGPT) and the Dot
 which go over real HTTP to the relay's MCP endpoint exactly as tunnel-client forwards them.
 Run: python3 test_codex_dot_bridge.py  (macOS or Linux with Codex installed)
 """
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -34,14 +35,15 @@ from unittest import mock
 # A checkout inherits its parent ACL. Python 3.13 mkdtemp sets an owner-only ACL
 # on Windows that prevents Codex's restricted token from entering the project.
 def project_parent(parent):
-    if os.name != "nt" or not os.environ.get("GITHUB_WORKSPACE"):
+    if os.name != "nt":
         return Path(tempfile.mkdtemp(dir=parent))
-    directory = Path(parent) / ("bridge-test-" + secrets.token_hex(6))
+    directory = Path(parent or Path.cwd()) / ("bridge-test-" + secrets.token_hex(6))
     directory.mkdir()
     return directory.resolve()
 
 
-ROOT = project_parent(os.environ.get("GITHUB_WORKSPACE"))
+ROOT = project_parent(None)
+atexit.register(shutil.rmtree, ROOT, ignore_errors=True)
 os.environ["CODEX_DOT_BRIDGE_HOME"] = str(ROOT / "unused")
 os.environ["CODEX_HOME"] = str(ROOT / "unused-codex")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -519,7 +521,7 @@ class Failures(RelayCase):
         old_files = bridge.HOME / "files" / "old"
         old_files.mkdir(parents=True)
         os.utime(old_files, (time.time() - 31 * 86400,) * 2)
-        bridge.Relay(self.cfg, transport=self.fake)
+        bridge.Relay(self.cfg, transport=self.fake).db.close()
         self.assertEqual(self.relay.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
         self.assertFalse(old_files.exists())
 
@@ -541,6 +543,7 @@ class Failures(RelayCase):
         bridge.HOME = home
         try:
             relay = bridge.Relay(self.cfg, transport=self.fake)
+            self.addCleanup(relay.db.close)
         finally:
             bridge.HOME = saved
         self.assertEqual([s[4] for s in relay.live_subs()], [None])  # the existing chat keeps taking every lane
@@ -552,7 +555,7 @@ class Failures(RelayCase):
         self.dot.subscribe(self.fake)
         proc = self.codex_exec("hello")
         job = self.fake.wait(1)["data"]["job_id"]
-        bridge.Relay(self.cfg, transport=self.fake)  # what a daemon restart does on boot
+        bridge.Relay(self.cfg, transport=self.fake).db.close()  # what a daemon restart does on boot
         self.assertEqual(self.job(job)["state"], "expired")
         out, _ = proc.communicate(timeout=60)
         self.assertIn("The bridge restarted", out)
@@ -2014,6 +2017,7 @@ class Daemon(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, str(Path(bridge.__file__)), "serve"],
                                 env=dict(self.env, PYTHONFAULTHANDLER="1"),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(proc.stderr.close)
         try:
             end, last = time.time() + 30, None  # CI macOS runners can be slow to start Python
             while time.time() < end:
@@ -2023,6 +2027,7 @@ class Daemon(unittest.TestCase):
                     conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1)
                     conn.request("GET", "/healthz")
                     last = conn.getresponse().status
+                    conn.close()
                     if last == 200:
                         break
                 except OSError as exc:
@@ -2076,15 +2081,32 @@ class Daemon(unittest.TestCase):
             self.assertFalse((self.home / "tunnel-args").exists())
             self.assertFalse(bridge.tunnel_ready())
             health = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
-            health.RequestHandlerClass = type("R", (http.server.BaseHTTPRequestHandler,), {
-                "do_GET": lambda s: (s.send_response(200), s.send_header("Content-Length", "0"), s.end_headers()),
-                "log_message": lambda *a: None})
+            class Probe(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload if self.path == "/health?details=true" else b"ready")
+
+                def log_message(self, *args):
+                    pass
+
+            health.RequestHandlerClass = Probe
             threading.Thread(target=health.serve_forever, daemon=True).start()
             (self.home / "tunnel-health.url").write_text(f"http://127.0.0.1:{health.server_port}\n")
-            self.assertTrue(bridge.tunnel_ready())
+            for payload in (b"", b"null", b"{}", b'{"ready":true}', b'{"ready":true,"components":null}'):
+                self.assertFalse(bridge.tunnel_ready())
+            plane = {"status": "ok", "details": {}}
+            for expected in (False, True, False):
+                payload = json.dumps({"ready": True, "components": {"control-plane": plane}}).encode()
+                self.assertEqual(bridge.tunnel_ready(), expected)
+                if expected:
+                    plane["status"] = "degraded"
+                else:
+                    plane["details"]["last_success"] = "2026-12-30T00:00:00Z"
             (self.home / "tunnel-health.url").write_text("http://evil.example:80\n")
             self.assertFalse(bridge.tunnel_ready())
             health.shutdown()
+            health.server_close()
         finally:
             bridge.HOME = old
 
@@ -2116,7 +2138,8 @@ FAKE_CODEX = r'''#!/usr/bin/env python3
 import os, sys, time
 args = sys.argv[1:]
 out, cwd = args[args.index("-o") + 1], args[args.index("-C") + 1]
-assert args[0] == "exec" and args[-1] == "-" and 'model_provider="%s"' % os.environ["FAKE_PROVIDER"] in args, args
+assert args[0] == "exec" and args[-1] == "-" and any(
+    'model_provider="%s"' % p in args for p in os.environ["FAKE_PROVIDER"].split(",")), args
 open(os.environ["FAKE_ARGS"], "w").write("\n".join(args))
 print('{"type":"thread.started","thread_id":"th-%s"}' % os.path.basename(os.path.dirname(out)), flush=True)
 task = sys.stdin.read()
@@ -2351,6 +2374,216 @@ class Delegate(DelegateCase):
         with self.assertRaisesRegex(SystemExit, "Unknown option --sandbox"):
             bridge.main(["x", "delegate", "--cwd", str(self.repo), "--sandbox", "fix it"])
         self.assertFalse((bridge.HOME / "delegated").exists() and any((bridge.HOME / "delegated").iterdir()))
+
+
+class Routing(DelegateCase):
+    """Several Dots: the bridge gives each task to a free one, and another one checks it."""
+
+    def setUp(self):
+        super().setUp()
+        self.one, self.two = self.dir / ".codex-dot-bridge", self.dir / ".codex-dot-bridge-bean-2"
+        for home, name, port in ((self.one, "Bean", 1), (self.two, "Bean 2", 2)):
+            home.mkdir()
+            (home / "config.json").write_text(json.dumps({"name": name, "port": port, "codex_token": name, "dot_token": "d"}))
+            with contextlib.closing(sqlite3.connect(home / "state.sqlite")) as db, db:
+                db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, state, root, cwd, lane, created, claimed, touched)")
+                db.execute("CREATE TABLE subs (expires)")
+                db.execute("INSERT INTO subs VALUES (?)", (time.time() + 9e5,))
+        bridge.HOME = self.one
+        os.environ["FAKE_PROVIDER"] = "bean,bean-2"
+        self.down, self.untunneled = set(), set()
+        for name, fake in (("relay_up", lambda cfg: cfg["port"] not in self.down),
+                           ("tunnel_ready", lambda home=None: home not in self.untunneled)):
+            patch = mock.patch.object(bridge, name, side_effect=fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for args in (("add", "-A"), ("-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x", "--allow-empty")):
+            subprocess.run(["git", *args], cwd=self.repo, check=True)
+        self.other = self.dir / "other"
+        self.other.mkdir()
+
+    def job(self, home, state="active", root="/else", age=1, claimed=True, lane=1):
+        at = time.time() - age
+        with contextlib.closing(sqlite3.connect(home / "state.sqlite")) as db, db:
+            db.execute("INSERT INTO jobs (state, root, cwd, lane, created, claimed, touched) VALUES (?,?,?,?,?,?,?)",
+                       (state, root, root, lane, at, at if claimed else None, at))
+
+    def clear(self, *homes):
+        for home in homes or (self.one, self.two):
+            with contextlib.closing(sqlite3.connect(home / "state.sqlite")) as db, db:
+                db.execute("DELETE FROM jobs")
+
+    def pick(self, folder=None, **kw):
+        return bridge.route(folder or self.repo, **kw)["name"]
+
+    def give(self, task="quick", folder=None, **kw):
+        said = self.run_cli(bridge.delegate, task, str(folder or self.repo), **kw)[1]
+        return self.started(said), re.search(r"on (Bean(?: 2)?) in", said).group(1), said
+
+    def test_the_free_dot_gets_the_task(self):
+        self.job(self.one)
+        self.assertEqual(self.pick(), "Bean 2")
+        self.job(self.two)
+        self.job(self.two)
+        self.assertEqual(self.pick(), "Bean")
+        self.clear()
+        self.job(self.two, "done", str(self.repo.resolve()))  # its run still waits in this project: a fast start
+        self.assertEqual(self.pick(), "Bean 2")
+        self.job(self.two, root="/busy")
+        self.assertEqual(self.pick(), "Bean")  # free beats fast
+        self.clear()
+        self.job(self.one, "done", age=5000)
+        self.job(self.two, "done", age=9000)
+        self.assertEqual(self.pick(), "Bean 2")  # both free: the one that rested longest
+
+    def test_a_dot_that_cannot_work_is_skipped(self):
+        for make in (lambda: self.down.add(1), lambda: self.untunneled.add(self.one),
+                     lambda: self.job(self.one, "expired", age=700, claimed=False),
+                     lambda: self.job(self.one, "queued", age=400, claimed=False)):
+            self.clear()
+            self.down.clear()
+            self.untunneled.clear()
+            self.job(self.two)  # it has work, so only the problem of the other one makes it the choice
+            make()
+            self.assertEqual(self.pick(), "Bean 2")
+        self.clear()
+        self.job(self.one, "queued", age=400, claimed=False)  # waits behind a running task in its lane: that's normal
+        self.job(self.one, age=500)
+        for _ in range(3):
+            self.job(self.two)
+        self.assertEqual(self.pick(), "Bean")
+        self.clear()
+        self.job(self.one, "expired", age=5000, claimed=False)  # long ago
+        self.job(self.two)
+        self.assertEqual(self.pick(), "Bean")
+        self.down.update((1, 2))
+        with self.assertRaisesRegex(SystemExit, "Bean: its bridge isn't running.*Bean 2: its bridge isn't running.*outside"):
+            self.pick()
+
+    def test_two_dots_never_share_a_folder(self):
+        self.job(self.one, root=str(self.repo.resolve()))
+        self.assertEqual(self.pick(), "Bean")  # queued behind it, though the other one is free
+        self.assertEqual(self.pick(self.other), "Bean 2")
+        self.assertEqual(self.pick(worktree=True), "Bean 2")
+        for kw in ({"only": "Bean 2"}, {"author": self.one.name}):
+            with self.assertRaisesRegex(SystemExit, "Bean is working in"):
+                self.pick(**kw)
+        self.down.add(1)  # the bridge stopped: its old open job must not keep the folder
+        self.assertEqual(self.pick(), "Bean 2")
+
+    def test_the_user_can_name_the_dot(self):
+        self.job(self.two)
+        self.assertEqual(self.pick(only="bean 2"), "Bean 2")
+        with self.assertRaisesRegex(SystemExit, "No Dot named Nova. You have: Bean, Bean 2"):
+            self.pick(only="Nova")
+        self.down.add(2)
+        with self.assertRaisesRegex(SystemExit, "Bean 2: its bridge isn't running"):
+            self.pick(only="Bean 2")
+
+    def test_tasks_started_together_spread_and_any_command_finds_them(self):
+        env = {**os.environ, "HOME": str(self.dir)}
+        code = ("import sys, codex_dot_bridge as b; from pathlib import Path\nb.HOME = Path(sys.argv[1])\n"
+                "b.relay_up = lambda c: True; b.tunnel_ready = lambda h=None: True; b.codex_bin = lambda: sys.argv[2]\n"
+                "b.delegate('SLEEP 8', sys.argv[3])")
+        folders = [self.dir / f"p{n}" for n in range(4)]
+        for folder in folders:
+            folder.mkdir()
+        runs = [subprocess.Popen([sys.executable, "-c", code, str(self.one), str(self.dir / "codex"), str(folder)], env=env,
+                                 cwd=Path(bridge.__file__).parent, stdout=subprocess.PIPE, text=True) for folder in folders]
+        said = [p.communicate(timeout=30)[0] for p in runs]
+        self.assertEqual(sorted(re.search(r"on (Bean(?: 2)?) in", s).group(1) for s in said), ["Bean"] * 2 + ["Bean 2"] * 2)
+        ids = [self.started(s) for s in said]
+        self.assertIn("Bean: ready, 2 of 6 tasks\nBean 2: ready, 2 of 6 tasks", bridge.dots())
+        bridge.HOME = self.two  # the other Dot's copy of the program knows the same tasks
+        with mock.patch.object(bridge, "bridge_cancel", return_value=True) as told:
+            self.assertEqual(self.run_cli(bridge.cancel, ids[:1])[0], 0)
+        self.assertEqual(told.call_args[0][0]["name"], re.search(r"on (Bean(?: 2)?) in", said[0]).group(1))
+        code, out = self.run_cli(bridge.wait, ids[1:], timeout=30, wait_all=True)
+        self.assertEqual((code, out.count("have another Dot check")), (0, 3))
+
+    def test_another_dot_reviews_the_work(self):
+        task, first, _ = self.give("add made.txt", worktree=True)
+        if not bridge._outcome(bridge.tasks() / task):
+            with self.assertRaisesRegex(SystemExit, "still runs"):
+                self.give("", review=task)
+        self.run_cli(bridge.wait, [task], timeout=30)
+        review, second, _ = self.give("the edge cases", review=task)
+        self.assertNotEqual(first, second)
+        meta = json.loads((bridge.tasks() / review / "meta.json").read_text())
+        self.assertEqual(meta["cwd"], json.loads((bridge.tasks() / task / "meta.json").read_text())["cwd"])
+        text = (bridge.tasks() / review / "task.md").read_text()
+        self.assertIn("Look at this first: the edge cases", text)
+        self.assertIn("add made.txt", text)
+        self.assertRegex(text, r"git diff [0-9a-f]{12}")
+        out = self.run_cli(bridge.wait, [review], timeout=30)[1]
+        self.assertNotIn("have another Dot check", out)
+        self.run_cli(bridge.apply, task)
+        review = self.give("", review=task)[0]  # applied: the review looks at the project
+        self.assertEqual(json.loads((bridge.tasks() / review / "meta.json").read_text())["cwd"], str(self.repo.resolve()))
+        self.run_cli(bridge.wait, [review], timeout=30)
+        self.down.add(1 if second == "Bean" else 2)
+        _, alone, said = self.give("", review=task)
+        self.assertEqual(alone, first)
+        self.assertIn("checks its own work", said)
+        for bad, why in (({"review": "nope"}, "No task"), ({"review": task, "worktree": True}, "Leave out")):
+            with self.assertRaisesRegex(SystemExit, why):
+                self.give("", **bad)
+
+    def test_a_fix_in_a_worktree_can_be_reviewed_after_apply(self):
+        # Seen live: the fix ran without --worktree in the first task's worktree, and its record didn't name the project.
+        task = self.give("add made.txt", worktree=True)[0]
+        self.run_cli(bridge.wait, [task], timeout=30)
+        fix = self.give("add made.txt", json.loads((bridge.tasks() / task / "meta.json").read_text())["cwd"])[0]
+        self.run_cli(bridge.wait, [fix], timeout=30)
+        self.run_cli(bridge.apply, fix)
+        review = self.give("", review=fix)[0]
+        self.assertEqual(json.loads((bridge.tasks() / review / "meta.json").read_text())["cwd"], str(self.repo.resolve()))
+        self.run_cli(bridge.wait, [review], timeout=30)
+
+    def test_one_bridge_down_fails_only_its_own_tasks(self):
+        self.job(self.two)
+        lost = self.give("SLEEP 60")[0]
+        self.clear()
+        kept, dot, _ = self.give("SLEEP 6", self.other)
+        self.assertEqual(dot, "Bean 2")
+        self.down.add(1)
+        with mock.patch.object(bridge, "BRIDGE_DOWN_S", 1):
+            code, out = self.run_cli(bridge.wait, [lost, kept], timeout=30, wait_all=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Task {lost} failed (the bridge stopped)", out)
+        self.assertIn(f"Task {kept} done", out)
+
+    def test_one_skill_for_all_dots(self):
+        skills = bridge.CODEX_CONFIG.parent / "skills"
+        old = skills / "bean-2-subagent/SKILL.md"
+        old.parent.mkdir(parents=True)
+        old.write_text(bridge.SKILL_MARK)  # from a version with one skill per Dot
+        bridge.HOME = self.two
+        bridge.apply_names({"name": "Bean 2"})
+        self.assertTrue(bridge.write_skill())
+        self.assertEqual([p.name for p in skills.iterdir()], ["bean-dots"])  # "use my Dots" must match the name
+        text = (skills / "bean-dots/SKILL.md").read_text()
+        for part in ("Bean and Bean 2", bridge.cli("delegate --review", self.one), '--dot "Bean 2"', "Up to 12 tasks"):
+            self.assertIn(part, text)
+        self.assertNotRegex(text, r"\{\w+\}")
+        (self.two / "config.json").write_text(json.dumps({"name": "Bean 2", "port": 2, "removed": True}))
+        self.assertTrue(bridge.write_skill(remove=True))  # Bean 2 was uninstalled: the skill is about Bean again
+        self.assertEqual([p.name for p in skills.iterdir()], ["bean-subagent"])
+        text = (skills / "bean-subagent/SKILL.md").read_text()
+        self.assertIn("Bean is the user's ChatGPT Dot", text)
+        self.assertNotIn("Bean 2", text)
+        self.assertNotIn("Routing", text)
+
+    def test_the_command_line_options(self):
+        with mock.patch.object(bridge, "delegate") as ran:
+            bridge.main(["x", "delegate", "--dot", "Bean 2", "--cwd", "/a", "fix", "it", "--worktree"])
+            bridge.main(["x", "delegate", "--review", "abc123"])  # never waits for stdin
+        self.assertEqual(ran.call_args_list, [
+            mock.call("fix it", "/a", worktree=True, only="Bean 2", review=None),
+            mock.call("", None, worktree=False, only=None, review="abc123")])
+        for bad in (["--dot"], ["--nope", "x"]):
+            with self.assertRaises(SystemExit):
+                bridge.main(["x", "delegate", *bad])
 
 
 class Worktrees(DelegateCase):
@@ -2785,7 +3018,7 @@ class SeveralDots(unittest.TestCase):
             "local.codex-dot-bridge", "local.codex-dot-bridge.plist", "codex-dot-bridge.service", ".codex-dot-bridge-worktrees"])
         self.assertEqual(json.loads(self.run_in(second, names)), [
             "local.codex-dot-bridge-pookie-2", "local.codex-dot-bridge-pookie-2.plist", "codex-dot-bridge-pookie-2.service",
-            ".codex-dot-bridge-pookie-2-worktrees"])
+            ".codex-dot-bridge-worktrees"])  # one place for all Dots, so any of them can go on with the work
         config = self.codex / "config.toml"
         config.write_text('model = "gpt-6.3-astra"\n')
         write = "c = b.load_config(); b.write_codex_config(c); b.write_codex_config(c); print(c['port'])"
@@ -2962,9 +3195,17 @@ class Setup(unittest.TestCase):
                 bridge.install_tunnel_client(download)
             download.assert_called_once()
 
-    def test_linux_preflight_and_windows_guidance(self):
-        with mock.patch.object(bridge.sys, "platform", "win32"), self.assertRaisesRegex(SystemExit, "macOS and Linux"):
-            bridge.main(["bridge.py", "setup"])
+    def test_linux_preflight_and_windows_connect(self):
+        with mock.patch.object(bridge.sys, "platform", "win32"), mock.patch.object(bridge, "windows_task") as task:
+            key = self.dir / "key"
+            key.write_text("sk-" + "x" * 40)
+            with mock.patch("builtins.print"):
+                bridge.main(["bridge.py", "connect", "tunnel_" + "t" * 32, str(key)])
+            task.assert_called_once_with()
+            self.assertEqual((bridge.HOME / "secrets/tunnel-key").read_text(), key.read_text())
+            self.assertFalse(self.launch)
+
+    def test_linux_cli_preflight(self):
         with mock.patch.object(bridge.sys, "platform", "linux"), mock.patch.object(bridge, "systemctl"), \
                 mock.patch.object(shutil, "which", return_value=None), self.assertRaisesRegex(SystemExit, "Codex CLI"):
             bridge.setup("Bean")
@@ -3131,7 +3372,7 @@ class Setup(unittest.TestCase):
                 mock.patch.object(bridge, "codex_bin", return_value="/x/codex"), mock.patch("builtins.print"):
             bridge.setup("Nova", "tunnel_" + "t" * 32, str(key))
         self.assertFalse(old_skill.exists())  # the old name's skill is gone
-        with sqlite3.connect(bridge.HOME / "state.sqlite") as db:  # bean.task.queued subscriptions don't get nova events
+        with contextlib.closing(sqlite3.connect(bridge.HOME / "state.sqlite")) as db, db:  # bean.task.queued subscriptions don't get nova events
             self.assertEqual(db.execute("SELECT count(*) FROM subs").fetchone()[0], 0)
         self.assertTrue((bridge.CODEX_CONFIG.parent / "skills/nova-subagent/SKILL.md").exists())
         self.assertIn("[model_providers.nova]", bridge.CODEX_CONFIG.read_text())
@@ -3214,6 +3455,7 @@ class Setup(unittest.TestCase):
 
         # One subscription for every lane works, but its tasks run one at a time: doctor asks for the missing lanes.
         relay = bridge.Relay(json.loads((bridge.HOME / "config.json").read_text()))
+        self.addCleanup(relay.db.close)
         relay.mark("chatgpt_seen")
         relay.db.execute("INSERT INTO subs (id, url, secret, expires, lane) VALUES ('s','u','x',?,NULL)", (time.time() + 86400 * 20,))
         relay.db.execute("INSERT INTO subs (id, url, secret, expires, lane) VALUES ('s1','u','x',?,1)", (time.time() + 86400 * 20,))
