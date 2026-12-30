@@ -3197,17 +3197,15 @@ def start(task, folder, codex, home, cfg, worktree, review):
 
 def windows_worker(run):
     # The worker owns the child handle. Never terminate a process by a saved Windows PID.
+    stop = Path("stop-request")
     with subprocess.Popen(run) as child:
         while child.poll() is None:
-            if Path("exit").exists():
+            if stop.exists():
                 child.terminate()
-                return
+                break
             time.sleep(0.2)
-        Path("exit.tmp").write_text(str(child.returncode))
-        try:
-            Path("exit.tmp").rename("exit")  # Windows refuses to overwrite cancellation
-        except FileExistsError:
-            Path("exit.tmp").unlink()
+    # Exiting the context waits for Codex. Only then may another task reuse this folder.
+    atomic_write(Path("exit"), stop.read_bytes() if stop.exists() else str(child.returncode).encode())
 
 
 def _alive(pid):
@@ -3363,19 +3361,26 @@ def cancel(ids, cfg=None):
             continue
         told = bridge_cancel(config_of(box, cfg), _thread(box))  # ends the bridge's turn now, so the project is free at once
         try:
+            pid = json.loads((box / "meta.json").read_text())["pid"]
+            deadline = time.monotonic() + 5
             if os.name == "nt":
-                atomic_write(box / "exit", b"cancelled")
+                atomic_write(box / "stop-request", b"cancelled")
+                while time.monotonic() < deadline and _alive(pid):
+                    time.sleep(0.05)
+                if _alive(pid):
+                    print(f"Task {task_id} is still stopping.")
+                    code = 1
+                    continue
             else:
-                pid = json.loads((box / "meta.json").read_text())["pid"]
                 os.killpg(pid, signal.SIGTERM)
-                for _ in range(50):  # a process that lives on could write into the folder of the next task
+                while time.monotonic() < deadline:
                     time.sleep(0.1)
                     os.killpg(pid, 0)
                 os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except (OSError, KeyError):
-            if not told:
+            if os.name == "nt" or not told:
                 print(f"Couldn't stop task {task_id}. {OUTSIDE}")
                 code = 1
                 continue
@@ -3428,7 +3433,7 @@ def wait(ids=None, timeout=WAIT_S, cfg=None, wait_all=False):
                         except (OSError, KeyError):
                             pass
                         try:
-                            atomic_write(box / "exit", b"bridge-down")
+                            atomic_write(box / ("stop-request" if os.name == "nt" else "exit"), b"bridge-down")
                         except OSError:
                             pass
         ended = [(b, o) for b, o in ((b, _outcome(b)) for b in pending) if o]

@@ -425,7 +425,7 @@ class EndToEnd(RelayCase):
         pid = json.loads((box / "meta.json").read_text())["pid"]
         self.assertTrue(bridge._alive(pid))
         self.assertIn("Cancelled task", cli("cancel", task))
-        self.assertTrue(self.wait_for(lambda: not bridge._alive(pid)))
+        self.assertFalse(bridge._alive(pid))
         self.assertEqual(bridge._outcome(box), "cancelled")
         self.assertEqual(self.job(job)["state"], "cancelled")
         self.assertIn("already ended", cli("cancel", task))
@@ -2953,9 +2953,12 @@ class Worktrees(DelegateCase):
         box = bridge.HOME / "delegated/aaa111"
         box.mkdir(parents=True)
         (box / "meta.json").write_text(json.dumps({"id": "aaa111", "cwd": str(self.repo), "started": time.time(), "pid": proc.pid}))
-        self.assertIn("Cancelled", self.run_cli(bridge.cancel, ["aaa111"])[1])
-        time.sleep(0.3)
-        self.assertEqual(proc.poll(), -signal.SIGKILL)
+        # A busy runner can wake up late on every poll. The overall grace period must stay bounded.
+        sleep = time.sleep
+        with mock.patch.object(bridge.time, "sleep", side_effect=lambda seconds: sleep(seconds + 0.08)):
+            self.assertIn("Cancelled", self.run_cli(bridge.cancel, ["aaa111"])[1])
+        self.assertEqual(proc.wait(timeout=2), -signal.SIGKILL)
+        self.assertFalse(late.exists())
         (box / "exit").unlink()
         (box / "meta.json").write_text(json.dumps({"id": "aaa111", "cwd": str(self.repo), "started": time.time() - 61}))
         self.assertEqual(bridge._outcome(box), "stopped")  # interrupted before Codex started
