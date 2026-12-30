@@ -3587,7 +3587,20 @@ def windows_task(remove=False):
 $ErrorActionPreference = 'Stop'
 $name = $env:BRIDGE_TASK
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+$task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+if ($task) {
+    # Tasks created from an elevated terminal can allow restart but deny replacement.
+    $action = $task.Actions[0]
+    $same = $action.Execute -eq $env:BRIDGE_PYTHON -and $action.Arguments -eq $env:BRIDGE_ARGS
+    $legacy = $action.Execute -eq $env:BRIDGE_CONSOLE -and $action.Arguments -eq $env:BRIDGE_LEGACY_ARGS
+    if ($env:BRIDGE_REMOVE -ne '1' -and ($same -or $legacy) -and $task.Actions.Count -eq 1 -and
+        $task.Principal.UserId -in @($user, $env:USERNAME) -and $task.Principal.RunLevel -eq 'Limited' -and
+        $task.Triggers.Count -eq 1 -and $task.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
+        $task.Triggers[0].Enabled -and $task.Settings.Enabled) {
+        Stop-ScheduledTask -TaskName $name
+        Start-ScheduledTask -TaskName $name
+        exit 0
+    }
     Stop-ScheduledTask -TaskName $name
     Unregister-ScheduledTask -TaskName $name -Confirm:$false
 }
@@ -3601,6 +3614,7 @@ Start-ScheduledTask -TaskName $name
 """
     background = Path(sys.executable).with_name("pythonw.exe")
     env = dict(os.environ, BRIDGE_TASK=name, BRIDGE_ARGS=args, BRIDGE_PYTHON=str(background) if background.is_file() else sys.executable,
+               BRIDGE_CONSOLE=sys.executable, BRIDGE_LEGACY_ARGS=subprocess.list2cmdline([str(HOME / "codex_dot_bridge.py"), "serve"]),
                BRIDGE_REMOVE=str(int(remove)))
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                    env=env, timeout=60, check=True)
@@ -3653,6 +3667,8 @@ def save_tunnel(tunnel_id, key):
 
 
 def connect(tunnel_id, key_file=None):
+    if os.name == "nt" and not key_file and not interactive_input():
+        raise SystemExit("Run connect in a console or supply the path to a key file.")
     try:
         key = Path(key_file).read_text().strip() if key_file else getpass.getpass("OpenAI API key (hidden): ").strip()
     except (OSError, ValueError):  # never echo the argument: it may be the key itself
@@ -3822,9 +3838,21 @@ def status():
     print(json.dumps(out, indent=2))
 
 
+def interactive_input():
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    if os.name == "nt":
+        # Windows reports NUL as a tty, but it cannot accept input.
+        import ctypes
+        import msvcrt
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())))
+    return True
+
+
 def ask(prompt, default=None, secret=False, valid=None):
     """One question in the terminal; empty answer takes the default; repeats until valid."""
-    if not sys.stdin.isatty():
+    if not interactive_input():
         raise SystemExit(f"Setup needs an answer to \"{prompt}\", but no one can type here. Run setup in Terminal, "
                          "or pass --name, --tunnel-id and --key-file.")
     while True:
@@ -3838,7 +3866,7 @@ def ask(prompt, default=None, secret=False, valid=None):
 
 def wait_until(check, what, timeout=None):
     """Poll check() every 2 s. Enter skips the wait. Returns True once it holds."""
-    interactive = sys.stdin.isatty()
+    interactive = interactive_input()
     if not interactive and timeout is None:
         return check()  # scripted setup: report, don't wait for a person
     print(f"  Waiting for {what}…" + (" (press Enter to skip)" if interactive else ""), flush=True)

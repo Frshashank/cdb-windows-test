@@ -36,7 +36,9 @@ class Install(unittest.TestCase):
                                         env=env, stdin=subprocess.DEVNULL, text=True,
                                         capture_output=True, timeout=120)
                 self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Setup needs an answer", result.stderr)
                 self.assertIn("--tunnel-id", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
                 self.assertIn("4/6 OpenAI tunnel", result.stdout)
                 skill = (codex / "skills/nova-subagent/SKILL.md").read_text(encoding="utf-8")
                 self.assertIn("powershell", skill)
