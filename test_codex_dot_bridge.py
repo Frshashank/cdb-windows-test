@@ -667,7 +667,8 @@ class Failures(RelayCase):
         self.assertEqual(self.fake.events, [])
         self.assertIn("local_reply kind=connection_test", (bridge.HOME / "bridge.log").read_text())
         # The same words in a normal chat still go to Pookie.
-        self.codex_exec("Reply with exactly: gateway-ok")
+        proc = self.codex_exec("Reply with exactly: gateway-ok")
+        self.addCleanup(proc.communicate, timeout=30)
         self.assertEqual(len([self.fake.wait(1)]), 1)
 
     def test_only_the_newest_pookie_chat_gets_tasks(self):
@@ -675,7 +676,8 @@ class Failures(RelayCase):
         self.dot.subscribe(self.fake)
         newest = self.dot.subscribe(self.fake, url=other)["result"]["id"]
         self.assertEqual([s[0] for s in self.relay.live_subs()], [newest])
-        self.codex_exec("hi")
+        proc = self.codex_exec("hi")
+        self.addCleanup(proc.communicate, timeout=30)
         self.fake.wait(1)
         time.sleep(0.5)
         self.assertEqual(len(self.fake.events), 1)
@@ -1945,6 +1947,7 @@ class RealHTTPS(unittest.TestCase):
     def tearDownClass(cls):
         for srv in cls.servers.values():
             srv.shutdown()
+            srv.server_close()
 
     def send(self, server="good", ips=("104.18.32.47",)):
         port = self.servers[server].server_port
@@ -2503,9 +2506,6 @@ class Routing(DelegateCase):
 
     def test_another_dot_reviews_the_work(self):
         task, first, _ = self.give("add made.txt", worktree=True)
-        if not bridge._outcome(bridge.tasks() / task):
-            with self.assertRaisesRegex(SystemExit, "still runs"):
-                self.give("", review=task)
         self.run_cli(bridge.wait, [task], timeout=30)
         review, second, _ = self.give("the edge cases", review=task)
         self.assertNotEqual(first, second)
@@ -2543,6 +2543,9 @@ class Routing(DelegateCase):
     def test_one_bridge_down_fails_only_its_own_tasks(self):
         self.job(self.two)
         lost = self.give("SLEEP 60")[0]
+        # Check an active task here. A short task can finish between checking its state and requesting review.
+        with self.assertRaisesRegex(SystemExit, "still runs"):
+            self.give("", review=lost)
         self.clear()
         kept, dot, _ = self.give("SLEEP 6", self.other)
         self.assertEqual(dot, "Bean 2")
@@ -3061,11 +3064,18 @@ class SeveralDots(unittest.TestCase):
             self.add("Pookie 3")
 
     def test_add_starts_setup_again_in_the_new_home(self):
-        with mock.patch.object(bridge.os, "execve", side_effect=SystemExit) as run, mock.patch.object(bridge, "HOME", self.first), \
-                mock.patch.dict(os.environ, {"HOME": str(self.user), "USERPROFILE": str(self.user)}), self.assertRaises(SystemExit):
-            bridge.main(["x", "setup", "--name", "Pookie 2", "--add", "--tunnel-id", "tunnel_x"])
-        self.assertEqual(run.call_args[0][1][2:], ["setup", "--name", "Pookie 2", "--tunnel-id", "tunnel_x"])
-        self.assertEqual(run.call_args[0][2]["CODEX_DOT_BRIDGE_HOME"], str(self.user / ".codex-dot-bridge-pookie-2"))
+        # Stop before installation. Exercise the actual child process and its argument handling.
+        script = self.user / "folder with spaces" / "codex_dot_bridge.py"
+        script.parent.mkdir()
+        shutil.copyfile(bridge.__file__, script)
+        env = dict(self.env, CODEX_HOME=str(self.user / "missing"), PYTHONUTF8="1")
+        result = subprocess.run([sys.executable, script, "setup", "--name", "Pookie 2", "--add"],
+                                env=env, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Open Codex once", result.stdout)
+        config = self.user / ".codex-dot-bridge-pookie-2/config.json"
+        self.assertEqual(json.loads(config.read_text())["name"], "Pookie 2")
+        self.assertEqual(json.loads((self.first / "config.json").read_text())["name"], "Pookie")
         with self.assertRaisesRegex(SystemExit, "name"):
             bridge.main(["x", "setup", "--add"])
 

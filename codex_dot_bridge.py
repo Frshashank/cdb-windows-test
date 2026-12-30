@@ -3662,10 +3662,11 @@ def connect(tunnel_id, key_file=None):
 
 def relay_up(cfg):
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)
-        conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
-        return conn.getresponse().status == 200
-    except OSError:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)) as conn:
+            conn.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{cfg['port']}"})
+            with conn.getresponse() as response:
+                return response.status == 200
+    except (OSError, http.client.HTTPException):
         return False
 
 
@@ -4057,8 +4058,12 @@ def main(argv):
         if not name:
             raise SystemExit("Give the other Dot's name: setup --add --name NAME")
         home = add_home(name)  # its names come from its home, so start again with that one
-        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), "setup", *rest],
-                  {**os.environ, "CODEX_DOT_BRIDGE_HOME": str(home)})
+        args = [sys.executable, str(Path(__file__).resolve()), "setup", *rest]
+        env = {**os.environ, "CODEX_DOT_BRIDGE_HOME": str(home)}
+        if os.name == "nt":
+            # Windows execve loses argument boundaries for names and paths with spaces.
+            sys.exit(subprocess.call(args, env=env))
+        os.execve(sys.executable, args, env)
     elif cmd == "setup":
         opts = dict(zip(rest[::2], rest[1::2]))
         sys.exit(setup(opts.get("--name"), opts.get("--tunnel-id"), opts.get("--key-file")))
